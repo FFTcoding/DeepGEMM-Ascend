@@ -3,6 +3,7 @@
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/mega_moe.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/mega_moe/timer_device.hpp>
 #include <deep_gemm/scheduler/mega_moe.hpp>
 #include <deep_gemm/simd/mega_moe.hpp>
 #include <deep_gemm/utils/math.hpp>
@@ -16,6 +17,17 @@ namespace deep_gemm::mega_moe {
 
 using layout::BLOCK_M;
 using layout::BLOCK_N;
+
+template <bool kTimer, const auto& workspace>
+__aicore__ inline typename timing::Timer<kTimer>::Task timer_task(
+    uint32_t task_idx, bool is_shared, const sched::ExpertCursor<workspace>& expert,
+    uint32_t pool_block_idx, uint32_t n_block_idx, uint32_t valid_m) {
+    uint32_t row = pool_block_idx * BLOCK_M;
+    if (not is_shared)
+        expert.get_m_block_range(pool_block_idx, row);
+    return {static_cast<int64_t>(task_idx), is_shared ? 0 : static_cast<int64_t>(expert.local_expert_idx),
+            row, n_block_idx, valid_m};
+}
 
 // Pipeline choices: double-buffer L0A/B and keep three A / four routed B stages in L1
 constexpr uint32_t kNumL0Stages = 2;
@@ -136,10 +148,10 @@ __aicore__ constexpr auto make_reduce_buffer(uint32_t addr = 0) {
 }
 
 // True when all tokens are processed; each step issues one output chunk
-template <const auto& workspace, bool kOverlapReduce>
+template <const auto& workspace, bool kOverlapReduce, bool kTimer>
 __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ bfloat16_t* output,
                                       uint32_t num_tokens, CombineReduceState<workspace>& state,
-                                      const ub_ptr<bfloat16_t>& ub_reduce_inputs, uint32_t num_steps = ~0u) {
+                                      const ub_ptr<bfloat16_t>& ub_reduce_inputs, timing::Timer<kTimer>& timer, uint32_t num_steps = ~0u) {
     constexpr auto& config = workspace.config;
     constexpr uint32_t kNumLinear2NBlocks = config.hidden / BLOCK_N;
     constexpr uint32_t kNumExpertsPerRank = config.num_experts / config.num_ranks;
@@ -206,6 +218,9 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ bfl
             const uint32_t num_channels = min(config.hidden - channel_base, num_chunk_channels);
             wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
 
+            typename timing::Timer<kTimer>::Scope reduce_timer(timer, timing::AIV_COMBINE_REDUCE,
+                {token_idx, -1, token_idx, channel_base / BLOCK_N, 1});
+
             // Pack valid routes, then shared output; keep the reserved stage stride
             uint32_t num_inputs = 0;
             for (uint32_t topk_slot_idx = 0; topk_slot_idx < config.num_topk + kHasSharedExperts; ++ topk_slot_idx) {
@@ -248,18 +263,21 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ bfl
     return true;
 }
 
-template <const auto& workspace, bool kOverlapReduce>
+template <const auto& workspace, bool kOverlapReduce, bool kTimer>
 __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ bfloat16_t* output,
                                               uint32_t num_tokens, uint32_t rank_idx, uint32_t aiv_idx,
-                                              CombineReduceState<workspace>& reduce, const layout::SymBuffer<>& sym_buffer) {
+                                              CombineReduceState<workspace>& reduce, const layout::SymBuffer<>& sym_buffer, timing::Timer<kTimer>& timer) {
     constexpr auto& config = workspace.config;
 
     // Drain communication before reusing UB
-    if constexpr (kOverlapReduce) {
-        notify<PIPE_MTE3, PIPE_S>(kCommDone);
-        wait<PIPE_MTE3, PIPE_S>(kCommDone);
-    } else {
-        comm::rank_barrier<workspace, 1>(buffer, sym_buffer, aiv_idx);
+    {
+        typename timing::Timer<kTimer>::Scope final_wait(timer, timing::AIV_FINAL_CROSS_RANK_WAIT, {}, false);
+        if constexpr (kOverlapReduce) {
+            notify<PIPE_MTE3, PIPE_S>(kCommDone);
+            wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        } else {
+            comm::rank_barrier<workspace, 1>(buffer, sym_buffer, aiv_idx);
+        }
     }
 
     // Drain reduce stages before changing chunk width
@@ -271,7 +289,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ bf
     // After draining, both AIVs reuse UB from offset 0 for two reduce stages
     constexpr auto ub_reduce_inputs = make_reduce_buffer<workspace>();
     comm::wait_until([&]() __aicore__ {
-        return advance_combine_reduce<workspace, kOverlapReduce>(buffer, output, num_tokens, reduce, ub_reduce_inputs);
+        return advance_combine_reduce<workspace, kOverlapReduce, kTimer>(buffer, output, num_tokens, reduce, ub_reduce_inputs, timer);
     }, [&]() __aicore__ {
         if (config.num_shared_experts > 0 and not reduce.shared_output_ready) {
             comm::print_local_timeout(rank_idx);
@@ -286,6 +304,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ bf
     // Empty ranks also wait for peer writes before the next invocation reuses scratch
     if constexpr (kOverlapReduce) {
         for (uint32_t peer_idx = aiv_idx; peer_idx < config.num_ranks; peer_idx += kNumAIVs) {
+            typename timing::Timer<kTimer>::Scope peer_wait(timer, timing::AIV_FINAL_CROSS_RANK_WAIT, {}, false);
             const auto prefix_ptr = workspace.metadata.combine_ready_prefix.get_ptr(buffer, peer_idx);
             comm::wait_until([&]() __aicore__ { return asc_load_dev(prefix_ptr) == ~uint64_t{0}; }, [&]() __aicore__ {
                 comm::print_peer_timeout(rank_idx, aiv_idx, peer_idx, asc_load_dev(prefix_ptr), true);
@@ -295,10 +314,10 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ bf
 }
 
 // AIV0: FP4 weights -> FP8 NZ -> L1B
-template <const auto& workspace, bool kOverlapReduce>
+template <const auto& workspace, bool kOverlapReduce, bool kTimer>
 __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ bfloat16_t* output,
                                             uint32_t num_tokens, CombineReduceState<workspace>& reduce, uint32_t num_total_m_blocks,
-                                            const layout::Weights& weights, uint32_t core_idx) {
+                                            const layout::Weights& weights, uint32_t core_idx, timing::Timer<kTimer>& timer) {
     constexpr auto& config = workspace.config;
     constexpr uint32_t kNumLinear1NBlocks = config.intermediate_hidden / (BLOCK_N / 2);
     constexpr uint32_t kNumLinear2NBlocks = config.hidden / BLOCK_N;
@@ -349,6 +368,10 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ bfloa
         const auto weight_data = (is_linear1 ? weights.l1.data : weights.l2.data) +
                                  weight_block_idx * BLOCK_N * (num_k / 2);
 
+        const auto task = timer_task<kTimer, workspace>(task_idx, false, expert_cursors[layer_idx],
+                                                        pool_block_idx, n_block_idx, valid_m);
+        typename timing::Timer<kTimer>::Scope weight_timer(timer,
+            is_linear1 ? timing::AIV_GMM1_PROLOGUE : timing::AIV_GMM2_PROLOGUE, task);
         const auto load_weights = [&]<uint32_t MAD_M>() __aicore__ {
             constexpr uint32_t BLOCK_K = MMAConfig<MAD_M>::BLOCK_K;
             constexpr uint32_t MAD_N = MMAConfig<MAD_M>::MAD_N;
@@ -387,8 +410,11 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ bfloa
                 }
 
                 // Reduce one chunk in unused UB
-                if (kOverlapReduce and num_total_m_blocks > kNumRingBlocks and pool_block_idx + num_reduce_window_m_blocks >= num_total_m_blocks)
-                    advance_combine_reduce<workspace, kOverlapReduce>(buffer, output, num_tokens, reduce, ub_reduce_inputs, 1);
+                if (kOverlapReduce and num_total_m_blocks > kNumRingBlocks and pool_block_idx + num_reduce_window_m_blocks >= num_total_m_blocks) {
+                    weight_timer.pause();
+                    advance_combine_reduce<workspace, kOverlapReduce, kTimer>(buffer, output, num_tokens, reduce, ub_reduce_inputs, timer, 1);
+                    weight_timer.resume();
+                }
             }
         };
         if (valid_m <= 128)
@@ -399,9 +425,9 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ bfloa
 }
 
 // AIC: shared and routed GEMMs
-template <const auto& workspace>
+template <const auto& workspace, bool kTimer>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
-                                         const layout::Weights& weights, uint32_t core_idx) {
+                                         const layout::Weights& weights, uint32_t core_idx, timing::Timer<kTimer>& timer) {
     constexpr auto& config = workspace.config;
     constexpr uint32_t kNumRingBlocks = workspace.get_num_ring_blocks();
     constexpr bool kHasSharedExperts = config.num_shared_experts > 0;
@@ -447,7 +473,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 break;
 
             // Consume metadata before routed L1B reuses the same intra-block event
-            wait_intra_block<PIPE_S, 0>(kMetadataFull);
+            {
+                typename timing::Timer<kTimer>::Scope metadata_wait(timer, timing::AIC_WAIT_INPUT_PREP, {}, false);
+                wait_intra_block<PIPE_S, 0>(kMetadataFull);
+            }
             num_total_m_blocks = asc_load_dev(num_m_blocks_certificate) & layout::kCountValueMask;
             metadata_ready = true;
             continue;
@@ -492,6 +521,11 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         const auto input = input_layout.data.get_ptr(buffer, input_m_idx * num_k);
         const auto input_sf = input_layout.sf.get_ptr(buffer, input_m_idx * num_sf_pairs);
 
+        const auto task = timer_task<kTimer, workspace>(task_idx, is_shared, expert_cursors[layer_idx],
+                                                        pool_block_idx, n_block_idx, valid_m);
+        const auto event = is_shared ? (is_linear1 ? timing::AIC_SHARED_GMM1 : timing::AIC_SHARED_GMM2) :
+                                      (is_linear1 ? timing::AIC_GMM1 : timing::AIC_GMM2);
+        typename timing::Timer<kTimer>::Scope gemm_timer(timer, event, task);
         const auto compute = [&]<uint32_t MAD_M>() __aicore__ {
             constexpr uint32_t BLOCK_K = MMAConfig<MAD_M>::BLOCK_K;
             constexpr uint32_t MAD_K = MMAConfig<MAD_M>::MAD_K;
@@ -533,11 +567,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                 }
 
                 // Prefetch independent weights before waiting for activations
-                if (k_idx == 0 and (not is_shared or not is_linear1))
+                if (k_idx == 0 and (not is_shared or not is_linear1)) {
+                    typename timing::Timer<kTimer>::WaitScope input_wait(timer, gemm_timer,
+                        is_linear1 ? timing::AIC_GMM1_WAIT : timing::AIC_GMM2_WAIT, task);
                     comm::wait_for_block<workspace>(buffer, rank_idx,
                         is_linear1 ? layout::kDispatched : layout::kLinear1Ready,
                         (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx,
                         is_linear1 ? kNumAICores : num_linear1_n_blocks);
+                }
 
                 // Load activations and scales
                 wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1a_stage_idx);
@@ -605,16 +642,20 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                             continue;
 
                         // Reuse output rows after all sends complete
-                        if (block_phase == sched::BlockPhase::kLinear2 and n_mad_idx == 0 and pool_block_idx >= kNumRingBlocks)
+                        if (block_phase == sched::BlockPhase::kLinear2 and n_mad_idx == 0 and pool_block_idx >= kNumRingBlocks) {
+                            typename timing::Timer<kTimer>::WaitScope output_wait(timer, gemm_timer, timing::AIC_OUTPUT_WAIT, task);
                             comm::wait_for_block<workspace>(buffer, rank_idx, layout::kCombineSent,
                                                             num_shared_m_blocks + pool_block_idx - kNumRingBlocks, kNumAICores);
+                        }
 
                         // One epilogue credit covers BLOCK_N columns
                         const uint32_t fix_step_m = is_linear1 ? STORE_BLOCK_M : valid_m;
                         for (uint32_t m_idx_in_block = 0; m_idx_in_block < valid_m; m_idx_in_block += fix_step_m) {
                             const uint32_t ub_stage_idx = m_idx_in_block / STORE_BLOCK_M;
-                            if (n_mad_idx == 0)
+                            if (n_mad_idx == 0) {
+                                typename timing::Timer<kTimer>::WaitScope credit_wait(timer, gemm_timer, timing::AIC_OUTPUT_WAIT, task, true);
                                 wait_intra_block<PIPE_FIX, 1>(kEpilogueEmpty, ub_stage_idx);
+                            }
                             if (is_linear1) {
                                 // Store MAD_N gate/up columns with a BLOCK_N destination stride
                                 const ub_ptr<bfloat16_t> ub_dst(STORE_BLOCK_M, BLOCK_N,
@@ -669,11 +710,11 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 }
 
 // AIV1: epilogue, dispatch, and combine
-template <const auto& workspace, bool kOverlapReduce>
+template <const auto& workspace, bool kOverlapReduce, bool kTimer>
 __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat16_t* output,
                                           uint32_t num_tokens, uint32_t rank_idx,
                                           CombineReduceState<workspace>& reduce,
-                                          float activation_clamp, uint32_t core_idx, const layout::SymBuffer<>& sym_buffer) {
+                                          float activation_clamp, uint32_t core_idx, const layout::SymBuffer<>& sym_buffer, timing::Timer<kTimer>& timer) {
     constexpr auto& config = workspace.config;
     constexpr uint32_t kNumLinear1NBlocks = config.intermediate_hidden / (BLOCK_N / 2);
     constexpr uint32_t kNumLinear2NBlocks = config.hidden / BLOCK_N;
@@ -809,8 +850,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
                 pull.src_rank_idx = 0;
         }
 
+        const auto task = timer_task<kTimer, workspace>(pull.pool_block_idx, false, pull.expert,
+                                                        pull.pool_block_idx, 0, pull.valid_m);
         for (uint32_t step_idx = 0; step_idx < kNumPullStages and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = pull.m_idx_in_block;
+            typename timing::Timer<kTimer>::Scope dispatch_timer(timer, timing::AIV_DISPATCH,
+                {task.id, task.expert, task.row + m_idx_in_block, -1, 1});
             pull.m_idx_in_block += kNumAICores;
             const uint32_t stage_idx = m_idx_in_block / kNumAICores % kNumPullStages;
             const uint64_t pool_m_idx = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + m_idx_in_block;
@@ -899,6 +944,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
 
         if (not is_linear1) {
             // Wait for Linear2 stores and return FIX credit
+            typename timing::Timer<kTimer>::Scope store_wait(timer, timing::AIV_GMM2_STORE_WAIT,
+                {epi.task_idx, is_shared ? 0 : -1, static_cast<int64_t>(pool_block_idx) * BLOCK_M, -1, 0}, false);
             wait_intra_block<PIPE_S, 1>(kEpilogueFull);
             notify_intra_block<PIPE_S, 1>(kEpilogueEmpty);
         } else {
@@ -929,10 +976,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
                                   stage_valid_m * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
                     notify<PIPE_MTE2, PIPE_V>(kTopkFull);
                 }
+                auto wait_task = timer_task<kTimer, workspace>(epi.task_idx, is_shared, epi.expert,
+                                                               pool_block_idx, epi.task_idx % num_n_blocks, stage_valid_m);
+                wait_task.row += stage_m_begin;
+                typename timing::Timer<kTimer>::Scope fix_wait(timer, timing::AIV_SWIGLU_WAIT, wait_task);
                 wait_intra_block<PIPE_V, 1>(kEpilogueFull, stage_idx);
                 if (not is_shared)
                     wait<PIPE_MTE2, PIPE_V>(kTopkFull);
             }
+
+            auto task = timer_task<kTimer, workspace>(epi.task_idx, is_shared, epi.expert,
+                                                       pool_block_idx, epi.task_idx % num_n_blocks, step_m);
+            task.row += epi.m_idx_in_block;
+            typename timing::Timer<kTimer>::Scope swiglu_timer(timer,
+                is_shared ? timing::AIV_SHARED_SWIGLU : timing::AIV_SWIGLU, task);
 
             // Quantize one row group
             const auto input = ub_accum[stage_idx].ptr() + m_idx_in_stage * BLOCK_N;
@@ -1012,9 +1069,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
         const auto src_metadata_base = src_metadata + static_cast<uint64_t>(pool_block_idx) * BLOCK_M;
         const auto src_block = routed_output + layout::get_ring_m_idx<workspace>(pool_block_idx) * config.hidden;
 
+        const auto task = timer_task<kTimer, workspace>(pool_block_idx, false, push.expert,
+                                                        pool_block_idx, 0, push.valid_m);
+
         // Send at most two rows before yielding
         for (uint32_t step_idx = 0; step_idx < 2 and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = push.m_idx_in_block;
+            typename timing::Timer<kTimer>::Scope combine_timer(timer, timing::AIV_COMBINE,
+                {task.id, task.expert, task.row + m_idx_in_block, -1, 1});
             const uint32_t stage_idx = (m_idx_in_block / kNumAICores) % kNumPushStages;
             const uint32_t combine_metadata = asc_load_dev(src_metadata_base + m_idx_in_block);
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
@@ -1085,7 +1147,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
         if (reduce_window_open) {
             publish_combine_prefix();
             if (num_total_m_blocks > kNumRingBlocks)
-                advance_combine_reduce<workspace, kOverlapReduce>(buffer, output, num_tokens, reduce, ub_reduce_inputs, 2);
+                advance_combine_reduce<workspace, kOverlapReduce, kTimer>(buffer, output, num_tokens, reduce, ub_reduce_inputs, timer, 2);
         }
 
         // Fetch the next epilogue task
@@ -1123,14 +1185,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ bfloat1
 }
 
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
-          uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden>
+          uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
+          bool kTimer = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ bfloat16_t* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             __gm__ const uint8_t* l1_weights, __gm__ const int16_t* l1_weights_sf,
                                             __gm__ const uint8_t* l2_weights, __gm__ const int16_t* l2_weights_sf,
                                             __gm__ const uint8_t* shared_l1_weights, __gm__ const int16_t* shared_l1_weights_sf,
                                             __gm__ const uint8_t* shared_l2_weights, __gm__ const int16_t* shared_l2_weights_sf,
                                             uint32_t num_tokens, float activation_clamp,
-                                            layout::SymBuffer<> sym_buffer) {
+                                            layout::SymBuffer<> sym_buffer, __gm__ int64_t* timer_buffer, uint32_t timer_capacity) {
     constexpr auto& workspace = layout::kWorkspace<kNumRanks, kNumExperts, kNumSharedExperts,
                                                    kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden>;
     constexpr auto& config = workspace.config;
@@ -1148,6 +1211,13 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ bfloat16_t* output, __gm__ in
 
     asc_init();
     const uint32_t core_idx = static_cast<uint32_t>(block_idx);
+    static_assert(timing::kNumLanes == kNumAICores * 3);
+    uint32_t timer_lane = core_idx * 3;
+    if ASCEND_IS_AIV {
+        timer_lane += static_cast<uint32_t>(asc_get_sub_block_id()) + 1;
+    }
+    timing::Timer<kTimer> timer(timer_buffer, timer_capacity, timer_lane);
+    const auto kernel_slot = timer.begin(timing::KERNEL_TIMING, {});
 
     const auto buffer = sym_buffer.get_base_ptr<__gm__ uint8_t*>();
     const uint32_t rank_idx = sym_buffer.rank_idx;
@@ -1159,8 +1229,13 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ bfloat16_t* output, __gm__ in
 
     // AIC: GEMMs, then wait for both AIVs
     if ASCEND_IS_AIC {
-        aic_gemm_pipeline<workspace>(buffer, num_tokens, rank_idx, weights, core_idx);
-        asc_sync_block_wait(PIPE_S, kCombineDoneID);
+        aic_gemm_pipeline<workspace, kTimer>(buffer, num_tokens, rank_idx, weights, core_idx, timer);
+        {
+            typename timing::Timer<kTimer>::Scope final_wait(timer, timing::AIC_FINAL_WAIT, {}, false);
+            asc_sync_block_wait(PIPE_S, kCombineDoneID);
+        }
+        timer.end(kernel_slot, true);
+        timer.flush();
         return;
     }
 
@@ -1175,19 +1250,26 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ bfloat16_t* output, __gm__ in
         min(ceil_div(num_tokens, kNumAIVs), num_tokens - first_token_idx);
     CombineReduceState<workspace> reduce{.token_idx = first_token_idx, .num_remaining_tokens = num_reduce_tokens};
 
-    // Clear counts before metadata publication
-    for (uint32_t expert_idx = aiv_idx; expert_idx < kNumExpertsPerRank; expert_idx += kNumAIVs)
-        asc_store_dev(workspace.metadata.expert_recv_count_sum.get_ptr(buffer, expert_idx), uint32_t{0});
-    if (aiv_idx == 0)
-        asc_store_dev(num_m_blocks_certificate, uint32_t{0});
-    if (aiv_idx < kNumExpertsPerRank)
-        asc_sync_data_barrier(DSB_DDR);
-    comm::rank_barrier<workspace>(buffer, sym_buffer, aiv_idx);
+    {
+        typename timing::Timer<kTimer>::Scope reset_timer(timer, timing::AIV_RESET);
+        // Clear counts before metadata publication
+        for (uint32_t expert_idx = aiv_idx; expert_idx < kNumExpertsPerRank; expert_idx += kNumAIVs)
+            asc_store_dev(workspace.metadata.expert_recv_count_sum.get_ptr(buffer, expert_idx), uint32_t{0});
+        if (aiv_idx == 0)
+            asc_store_dev(num_m_blocks_certificate, uint32_t{0});
+        if (aiv_idx < kNumExpertsPerRank)
+            asc_sync_data_barrier(DSB_DDR);
+    }
+    {
+        typename timing::Timer<kTimer>::Scope sync_timer(timer, timing::AIV_INPUT_CROSS_RANK_SYNC, {}, false);
+        comm::rank_barrier<workspace>(buffer, sym_buffer, aiv_idx);
+    }
 
     // AIV0: metadata and routed weights
     if (subblock_idx == 0) {
         const uint32_t num_metadata_workers = min(max(ceil_div(num_tokens * config.num_topk, layout::kNumDispatchThreads), 1u), kNumAICores);
         if (core_idx < num_metadata_workers) {
+            typename timing::Timer<kTimer>::Scope metadata_timer(timer, timing::AIV_ROUTE_METADATA);
             // SIMT reads UB offsets; metadata owns this scratch until the VF completes
             __ubuf__ int64_t offsets[kNumRanks];
             for (uint32_t i = 0; i < kNumRanks; ++ i)
@@ -1200,22 +1282,28 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ bfloat16_t* output, __gm__ in
             wait<PIPE_V, PIPE_S>(kMetadataDone);
         }
 
-        const uint32_t num_total_m_blocks = comm::wait_dispatch_metadata<workspace>(buffer, rank_idx, core_idx, cumulative_local_expert_recv_stats);
+        uint32_t num_total_m_blocks;
+        {
+            typename timing::Timer<kTimer>::Scope metadata_wait(timer, timing::AIV_METADATA_WAIT, {}, false);
+            num_total_m_blocks = comm::wait_dispatch_metadata<workspace>(buffer, rank_idx, core_idx, cumulative_local_expert_recv_stats);
+        }
 
         // Notify AIV1 via GM and AIC via event
         asc_store_dev(workspace.progress.metadata_ready.get_ptr(buffer, core_idx), uint8_t{1});
         notify_intra_block<PIPE_S, 0>(kMetadataFull);
 
-        aiv0_weight_pipeline<workspace, kOverlapReduce>(buffer, output, num_tokens, reduce, num_total_m_blocks, weights, core_idx);
+        aiv0_weight_pipeline<workspace, kOverlapReduce, kTimer>(buffer, output, num_tokens, reduce, num_total_m_blocks, weights, core_idx, timer);
     } else {
         // AIV1: epilogue and communication
-        aiv1_epilogue_comm<workspace, kOverlapReduce>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer);
+        aiv1_epilogue_comm<workspace, kOverlapReduce, kTimer>(buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, timer);
     }
 
-    combine_reduce<workspace, kOverlapReduce>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, sym_buffer);
+    combine_reduce<workspace, kOverlapReduce, kTimer>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, sym_buffer, timer);
 
     // Notify AIC after final output stores
     asc_sync_block_arrive(PIPE_MTE3, kCombineDoneID);
+    timer.end(kernel_slot, true);
+    timer.flush();
 }
 
 } // namespace deep_gemm::mega_moe

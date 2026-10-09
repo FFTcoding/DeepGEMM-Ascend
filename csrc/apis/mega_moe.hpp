@@ -15,6 +15,7 @@
 #include <torch/torch.h>
 
 #include <deep_gemm/layout/mega_moe.hpp>
+#include <deep_gemm/mega_moe/timer.hpp>
 
 #include "../backends/hccl.hpp"
 #include "../jit/jit.hpp"
@@ -140,7 +141,8 @@ static void fp8_fp4_mega_moe(
     const std::tuple<int, int, int>& recipe,
     const std::string& activation,
     const std::optional<float>& activation_clamp_opt,
-    const bool& fast_math
+    const bool& fast_math,
+    const std::optional<torch::Tensor>& timer_buffer
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -166,6 +168,35 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(sym_buffer_ptrs[rank_idx] == reinterpret_cast<int64_t>(sym_buffer.data_ptr()));
     DJ_HOST_ASSERT(y.scalar_type() == torch::kBFloat16 and y.is_contiguous());
     DJ_HOST_ASSERT(y.device().type() == c10::DeviceType::PrivateUse1);
+
+    // The caller owns this local trace allocation until the stream completes.
+    uint32_t timer_capacity = 0;
+    if (timer_buffer.has_value()) {
+        const auto& timer = *timer_buffer;
+        DJ_HOST_ASSERT(timer.scalar_type() == torch::kInt64 and timer.is_contiguous());
+        DJ_HOST_ASSERT(timer.device() == y.device());
+        DJ_HOST_ASSERT(timer.dim() == 2 and timer.size(0) == timing::kNumLanes);
+        DJ_HOST_ASSERT(timer.size(1) > timing::kHeaderWords);
+        const auto words = timer.size(1) - timing::kHeaderWords;
+        DJ_HOST_ASSERT(words % timing::kRecordWords == 0);
+        DJ_HOST_ASSERT(words / timing::kRecordWords <= std::numeric_limits<uint32_t>::max());
+        timer_capacity = static_cast<uint32_t>(words / timing::kRecordWords);
+        // Timer stores must not alias output, communication storage or weights.
+        const auto begin = reinterpret_cast<uintptr_t>(timer.data_ptr());
+        const auto end = begin + timer.nbytes();
+        const auto disjoint = [&](const torch::Tensor& tensor) {
+            const auto other_begin = reinterpret_cast<uintptr_t>(tensor.data_ptr());
+            return end <= other_begin or other_begin + tensor.nbytes() <= begin;
+        };
+        DJ_HOST_ASSERT(disjoint(y) and disjoint(sym_buffer));
+        for (const auto* tuple : {&l1_weights_tuple, &l2_weights_tuple})
+            DJ_HOST_ASSERT(disjoint(std::get<0>(*tuple)) and disjoint(std::get<1>(*tuple)));
+        for (const auto* tuple : {&shared_l1_weights_tuple_opt, &shared_l2_weights_tuple_opt})
+            if (tuple->has_value())
+                DJ_HOST_ASSERT(disjoint(std::get<0>(tuple->value())) and disjoint(std::get<1>(tuple->value())));
+        if (cumulative_local_expert_recv_stats.has_value())
+            DJ_HOST_ASSERT(disjoint(*cumulative_local_expert_recv_stats));
+    }
 
     // Check stats counter
     const uint32_t num_experts_per_rank = num_experts / num_ranks;
@@ -200,11 +231,17 @@ static void fp8_fp4_mega_moe(
         .rank_idx = static_cast<uint32_t>(rank_idx),
         .num_tokens = num_tokens,
         .activation_clamp = static_cast<float>(c10::BFloat16(activation_clamp)),
+        .timer_buffer = timer_buffer.has_value() ? timer_buffer->data_ptr<int64_t>() : nullptr,
+        .timer_capacity = timer_capacity,
     });
 }
 
 static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
+    m.attr("_mega_moe_timer_num_lanes") = timing::kNumLanes;
+    m.attr("_mega_moe_timer_header_words") = timing::kHeaderWords;
+    m.attr("_mega_moe_timer_record_words") = timing::kRecordWords;
+    m.attr("_mega_moe_timer_version") = timing::kVersion;
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
@@ -221,7 +258,8 @@ static void register_apis(py::module_& m) {
           py::arg("sym_buffer_ptrs"), py::arg("rank_idx"), py::arg("num_max_tokens_per_rank"),
           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
-          py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"));
+          py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
+          py::arg("timer_buffer") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe

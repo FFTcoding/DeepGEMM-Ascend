@@ -119,12 +119,13 @@ class MegaMoECase:
         buffer.topk_weights[:num_tokens].copy_(self.topk_weights)
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=torch.bfloat16, device='npu')
 
-    def run_fused(self, cumulative_local_expert_recv_stats=None):
+    def run_fused(self, cumulative_local_expert_recv_stats=None, timer_buffer=None):
         deep_gemm.fp8_fp4_mega_moe(
             self.y, self.transformed_l1_weights, self.transformed_l2_weights, self.buffer,
             shared_l1_weights=self.transformed_shared_l1_weights,
             shared_l2_weights=self.transformed_shared_l2_weights,
-            cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp)
+            cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
+            timer_buffer=timer_buffer)
         return self.y
 
     def run_baseline(self):
@@ -269,6 +270,18 @@ def test(local_rank, args):
             case.create_inputs(num_tokens)
             if not args.skip_correctness:
                 check_correctness(case, args.num_correctness_tests)
+            if args.timer_output:
+                # Compare enabled/disabled specializations on the same inputs,
+                # also after buffer reuse.
+                expected = case.run_fused().clone()
+                timer = deep_gemm.create_mega_moe_timer_buffer(case.y.device, args.timer_capacity)
+                for _ in range(2):
+                    case.run_fused(timer_buffer=timer)
+                    torch.npu.synchronize()
+                    torch.testing.assert_close(case.y, expected, rtol=0, atol=0)
+                prefix = Path(args.timer_output) / f'case_{case_idx}_rank_{group.rank()}'
+                deep_gemm.export_mega_moe_timer(timer, prefix, rank=group.rank(), cycles_per_us=args.timer_cycles_per_us)
+                del timer
             if not args.skip_prof:
                 dist_print(benchmark(case), once_in_node=True)
             else:
@@ -304,6 +317,9 @@ if __name__ == '__main__':
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
+    parser.add_argument('--timer-output', type=str, help='export a separate timed invocation per case/rank')
+    parser.add_argument('--timer-capacity', type=int, default=16384, help='event records per AIC/AIV lane')
+    parser.add_argument('--timer-cycles-per-us', type=float, default=1000.0)
     args = parser.parse_args()
 
     args.skip_correctness |= args.num_correctness_tests == 0 or args.skip_baseline or args.num_processes == 1

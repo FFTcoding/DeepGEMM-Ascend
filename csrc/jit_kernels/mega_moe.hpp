@@ -19,6 +19,8 @@ struct MegaMoEArgs {
     uint32_t rank_idx;
     uint32_t num_tokens;
     float activation_clamp;
+    int64_t* timer_buffer = nullptr;
+    uint32_t timer_capacity = 0;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -28,12 +30,12 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
-        config.num_topk, config.hidden, config.intermediate_hidden);
+        config.num_topk, config.hidden, config.intermediate_hidden, args.timer_buffer != nullptr ? "true" : "false");
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code);
         return;
@@ -47,7 +49,8 @@ static void __instantiate() {{
 
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y, args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
-                mega_moe::layout::SymBuffer<>(args.sym_buffer_ptrs, args.rank_idx));
+                mega_moe::layout::SymBuffer<>(args.sym_buffer_ptrs, args.rank_idx),
+                args.timer_buffer, args.timer_capacity);
 }
 
 } // namespace deep_gemm

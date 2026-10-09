@@ -2,6 +2,7 @@ import torch
 import torch.distributed as dist
 
 from .. import _C
+from .timer import create_mega_moe_timer_buffer, export_mega_moe_timer
 
 BLOCK_N = _C._mega_moe_block_n
 
@@ -166,7 +167,14 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      recipe: tuple[int, int, int] = (1, 1, 32),
                      activation: str = 'swiglu',
                      activation_clamp: float | None = None,
-                     fast_math: bool = True) -> None:
+                     fast_math: bool = True,
+                     timer_buffer: torch.Tensor | None = None) -> None:
+    """Run fused MoE; an optional timer_buffer records per-lane stages and waits.
+
+    Allocate with create_mega_moe_timer_buffer. Keep it alive until the current
+    stream completes, then export with export_mega_moe_timer. Reuse overwrites
+    the previous invocation; use distinct buffers for concurrent streams.
+    """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
     _C.fp8_fp4_mega_moe(
         y,
@@ -180,5 +188,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         sym_buffer.hidden, sym_buffer.intermediate_hidden, sym_buffer.num_shared_experts,
         recipe,
         activation, activation_clamp,
-        fast_math
+        fast_math, timer_buffer
     )

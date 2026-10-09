@@ -82,6 +82,8 @@ from .mega import (
     SymmBuffer,
     transform_weights_for_mega_moe,
     fp8_fp4_mega_moe,
+    create_mega_moe_timer_buffer,
+    export_mega_moe_timer,
 )
 
 # Epilogue classes

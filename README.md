@@ -163,6 +163,65 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
+#### MegaMoE device stage timing
+
+Pass an optional `timer_buffer` to record timestamps for each of the 32 groups'
+AIC, AIV0 and AIV1 lanes. This follows the DeepEP experimental MegaMoE timer's
+stage/wait separation, adapted to this kernel's C API and interleaved scheduler.
+The existing call remains valid and selects a JIT specialization that removes
+timestamp reads, timer stores and timer barriers.
+
+```python
+timer = deep_gemm.create_mega_moe_timer_buffer(device=y.device, capacity=16384)
+deep_gemm.fp8_fp4_mega_moe(
+    y, l1_weights, l2_weights, sym_buffer,
+    shared_l1_weights=shared_l1_weights, shared_l2_weights=shared_l2_weights,
+    timer_buffer=timer,
+)
+csv_path, trace_path = deep_gemm.export_mega_moe_timer(
+    timer, f"timings/rank_{sym_buffer.group.rank()}", rank=sym_buffer.group.rank(),
+)
+```
+
+Open `.trace.json` in Chrome tracing or Perfetto. CSV retains raw system cycles,
+stage names, lane, local expert, expert-relative row range, N tile and scheduler
+task ID. `task_wave = task_id // 32` describes a scheduler batch within its own
+GMM family; it is not a global Wave ID. Shared experts execute as one widened
+GEMM and appear as shared expert 0. Dispatch/combine sends record each actual
+strided row; reduction records each output token/channel chunk.
+
+GMM intervals split around existing activation and output dependency waits.
+SwiGLU FIX waits and final rank waits are separate events. Combine send timing
+starts after GMM2 readiness passes, so it excludes GMM2 polling. The interleaved
+AIV service loop can do useful dispatch/reduce work while another dependency is
+pending; its polling is not reported as a standalone blocking wait. Shared
+weight loads are included in the shared GMM intervals. Execution endpoints drain
+the local pipes to include asynchronous completion; timing therefore perturbs
+pipeline overlap. Pipeline event waits drain before/after their queued wait when
+needed to make Scalar timestamps reflect completion. Use the ordinary invocation for performance benchmarking.
+
+The trace tensor is local NPU `int64[96, 2 + capacity * 8]` storage, approximately
+96 MiB at capacity 16384. Keep it alive until the producing stream finishes;
+reuse overwrites the previous invocation and concurrent streams need separate
+buffers. The exporter synchronizes the device and rejects capacity overflow,
+unknown versions and incomplete records. Increase `--timer-capacity` if needed.
+Cycle conversion defaults to 1000 system cycles/us; override `cycles_per_us` for
+another platform. Rank traces use separate local clock origins.
+
+The distributed test can export timings and check enabled/disabled output equality:
+
+```bash
+python tests/test_mega_moe.py --hidden 5120 --intermediate-hidden 2304 \
+    --num-experts 96 --num-topk 6 --num-tokens 256 --num-shared-experts 1 \
+    --timer-output timings --timer-capacity 16384 --skip-prof
+```
+
+CPU-only decoder and device-log protocol checks (no CANN/PyTorch required):
+
+```bash
+python3 tests/test_mega_moe_timer.py
+```
+
 ### HC Prenorm GEMM
 
 Prenorm GEMM for the DeepSeek mHC (Manifold-Constrained Hyper-Connections) module, which nearly saturates the HBM write bandwidth.
