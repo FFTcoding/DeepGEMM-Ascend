@@ -160,7 +160,7 @@ class MegaMoECase:
         buffer.topk_weights[:num_tokens].copy_(self.topk_weights)
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
-    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None):
+    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None):
         out = self.y if out is None else out
         rms_weight = self.rms_weight if use_rms_norm else None
         deep_gemm.fp8_fp4_mega_moe(
@@ -169,7 +169,7 @@ class MegaMoECase:
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency)
+            low_latency=low_latency, timer=timer)
         return out
 
     def run_baseline(self, synchronize_compile=False):
@@ -365,6 +365,11 @@ def test(local_rank, args):
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config[3])
                     case.run_fused(low_latency=args.low_latency)
+                    if args.timer_dir is not None:
+                        # The JIT key depends on timer presence, not the runtime slot count.
+                        lanes, fields, _ = deep_gemm._C._mega_moe_timer_layout
+                        probe = torch.empty((lanes, 2, fields), dtype=torch.int64, device=case.y.device)
+                        case.run_fused(low_latency=args.low_latency, timer=probe)
                     if args.rms_norm:
                         case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
                     if not args.skip_correctness and args.low_latency is None and config[3] <= 4096:
@@ -385,10 +390,16 @@ def test(local_rank, args):
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
                     check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
+                if args.timer_dir is not None:
+                    from deep_gemm.testing.mega_moe_timer import capture_timer
+                    capture_timer(case, args.low_latency, args.timer_capacity,
+                                  args.timer_dir / f'case_{case_idx:03d}_bs{num_tokens}', dist.get_rank(),
+                                  check_output=not args.skip_correctness)
                 if not args.skip_prof:
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency), once_in_node=True)
                 else:
-                    dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
+                    status = 'PASS' if not args.skip_correctness else ('TIMER' if args.timer_dir else 'SKIP')
+                    dist_print(status, once_in_node=True)
         finally:
             case.destroy()
             del case
@@ -425,10 +436,14 @@ if __name__ == '__main__':
                         help='override low_latency mode (default: auto)')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
+    parser.add_argument('--timer-dir', type=Path, help='capture one separate timed forward per case and global rank')
+    parser.add_argument('--timer-capacity', type=int, default=4096, help='maximum timer events per hardware lane')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.timer_dir is not None and not 1 <= args.timer_capacity <= 2**32 - 1:
+        parser.error('--timer-capacity must be between 1 and 2**32 - 1')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')

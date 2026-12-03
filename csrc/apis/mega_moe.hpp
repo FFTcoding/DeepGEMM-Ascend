@@ -14,6 +14,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <torch/torch.h>
+#include <magic_enum/magic_enum.hpp>
 
 #include <deep_gemm/layout/mega_moe.hpp>
 
@@ -158,7 +159,8 @@ static void fp8_fp4_mega_moe(
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
-    const std::optional<bool>& low_latency
+    const std::optional<bool>& low_latency,
+    const std::optional<torch::Tensor>& timer
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -192,6 +194,13 @@ static void fp8_fp4_mega_moe(
         DJ_HOST_ASSERT(rms_weight->scalar_type() == y.scalar_type() and rms_weight->is_contiguous());
         DJ_HOST_ASSERT(rms_weight->device() == y.device());
         DJ_HOST_ASSERT(rms_eps.has_value() and std::isfinite(rms_eps.value()) and rms_eps.value() > 0);
+    }
+
+    if (timer.has_value()) {
+        DJ_HOST_ASSERT(timer->device() == y.device() and timer->scalar_type() == torch::kInt64);
+        DJ_HOST_ASSERT(timer->is_contiguous() and timer->dim() == 3 and timer->size(0) == layout::kTimerLanes);
+        DJ_HOST_ASSERT(timer->size(1) >= 2 and timer->size(1) - 1 <= std::numeric_limits<uint32_t>::max());
+        DJ_HOST_ASSERT(timer->size(2) == layout::kTimerFields);
     }
 
     // Check stats counter
@@ -228,10 +237,17 @@ static void fp8_fp4_mega_moe(
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
+        .timer = timer ? timer->data_ptr<int64_t>() : nullptr,
+        .timer_capacity = timer ? static_cast<uint32_t>(timer->size(1) - 1) : 0u,
     });
 }
 
 static void register_apis(py::module_& m) {
+    m.attr("_mega_moe_timer_layout") = py::make_tuple(layout::kTimerLanes, layout::kTimerFields, layout::kTimerVersion);
+    py::list timer_names;
+    for (auto name : magic_enum::enum_names<layout::TimerEvent>())
+        timer_names.append(py::str(std::string(name)));
+    m.attr("_mega_moe_timer_events") = timer_names;
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
@@ -250,7 +266,8 @@ static void register_apis(py::module_& m) {
           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
-          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
+          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
+          py::arg("timer") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe

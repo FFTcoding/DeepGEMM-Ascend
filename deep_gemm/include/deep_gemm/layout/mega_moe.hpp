@@ -8,6 +8,17 @@
 
 namespace deep_gemm::mega_moe::layout {
 
+// Per-lane timer tensor: header [attempted, begin, end, version], then event rows.
+constexpr int64_t kTimerVersion = 1, kTimerFields = 8;
+constexpr uint32_t kTimerLanes = kNumAICores * 3;
+enum class TimerEvent {
+    AIC_METADATA_WAIT, AIC_GMM1_READY_CHECK, AIC_GMM2_READY_CHECK,
+    AIC_GMM1_TILE, AIC_GMM2_TILE, AIC_SHARED_GMM1_TILE, AIC_SHARED_GMM2_TILE,
+    AIV_METADATA_ISSUE, AIV_METADATA_WAIT, AIV_FP4_LOAD_ISSUE, AIV_FP4_TO_FP8_ISSUE,
+    AIV_FP8_UB_TO_L1_ISSUE, AIV_DISPATCH_ROW, AIV_SWIGLU_ISSUE, AIV_SHARED_SWIGLU_ISSUE,
+    AIV_COMBINE_ROW, AIV_EARLY_REDUCE_ISSUE, AIV_FINAL_REDUCE_ISSUE
+};
+
 // Logical blocks keep the GM stride and task count independent of the MAD shape
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
 constexpr uint32_t kNumCompletionMBlocks = 16;
