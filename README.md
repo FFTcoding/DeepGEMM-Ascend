@@ -174,6 +174,27 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
+#### 在主节点一键测真实 EP64 MegaMoE
+
+在第一台机器 `141.61.54.180` 上启动。其余七台按脚本中的 IP 顺序分配节点 rank。
+每台使用 8 张卡、同一绝对路径的代码及本分支编译的 DeepGEMM。主节点使用 SSH 非交互登录其余节点并通过 SCP 收集文件。
+默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
+默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
+
+在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
+
+```bash
+python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 0
+python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
+```
+
+各节点的非交互 shell 若需加载 CANN/Python，追加 `--env-file /absolute/path/to/env.sh`。
+该文件在每台机器上分别 source。`--hosts` 可覆盖节点列表，第一项为当前主节点及 rendezvous 地址。`--port` 可覆盖默认端口 8361。
+
+- `--timer 0` 使用无算子内打点的特化。每个 case 预热 10 次，msprof 正式采 30 次。预热前执行 AllReduce，正式每轮按清 L2、NPU sleep、单元素 FP32 AllReduce、MegaMoE 的顺序执行。每个 rank 的 `*_msprof.csv` 保留 30 个按设备时间排序的 kernel 主记录，含迭代编号、task ID、起止时间和耗时。`rank_max_percentiles.csv` 先按每轮取最慢 rank，再对 30 个值计算 P50/P95/P99（线性插值）。
+- `--timer 1` 每个 case 先将计时器缓冲区清零，再执行 AllReduce 和一次开启设备打点的 forward，导出所有 rank 的原始 cycle CSV 和 trace JSON。此路径跳过常规 msprof 和 baseline。
+- 每次启动在主节点当前目录创建一个新的 `megamoe_ep64_timer*` 目录，含参数、每节点日志及 `nodeNN/caseNNN_bs*_shared1/rankNNNN_*`。远端节点的副本保存在 checkout 下的 `.megamoe-runs/<本次目录名>/nodeNN`。启动器在收齐并检查全部结果后返回成功。
+
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 设备源码基于官方 `main` 的 `fd5d22d`，未带批量反量化与 UB 交错优化。

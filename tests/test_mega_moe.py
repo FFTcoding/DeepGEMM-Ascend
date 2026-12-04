@@ -1,6 +1,7 @@
 import argparse
 from functools import partial
 import importlib.util
+import os
 from itertools import groupby, product
 from pathlib import Path
 import sys
@@ -295,9 +296,15 @@ def check_correctness(case, num_runs, low_latency=None):
         assert torch.equal(stats, expected_stats), 'cumulative expert counts differ'
 
 
-def benchmark(case, skip_baseline_timing=False, low_latency=None):
+def sync_before_forward(group):
+    if not int(os.getenv('EP_DISABLE_BARRIER_PROFILING', '0')):
+        dist.all_reduce(torch.ones(1, device='npu', dtype=torch.float32), group=group)
+
+
+def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None):
+    sync_before_forward(case.buffer.group)
     profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
-    prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency))
+    prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency), sample_csv=sample_csv)
     on_us = profile(partial(case.run_fused, low_latency=low_latency)).dur_us if case.rms_weight is not None else 0.0
     baseline_us = 0.0
     if case.ep_buffer is not None and not skip_baseline_timing:
@@ -404,16 +411,20 @@ def test(local_rank, args):
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
                 if not args.skip_correctness:
+                    sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
                     check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
                 if not args.skip_prof:
-                    dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency), once_in_node=True)
+                    sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
+                                  f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
+                    dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
+                                         sample_csv=sample_csv), once_in_node=True)
                 else:
                     dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
                 if timer is not None:
                     timer.zero_()
-                    dist.barrier(group)
+                    sync_before_forward(group)
                     case.run_fused(low_latency=args.low_latency, timer=timer)
                     # The copy waits for the kernel on this worker's current stream.
                     trace_dir = args.timer_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
@@ -440,7 +451,7 @@ if __name__ == '__main__':
     parser.add_argument('--intermediate-hidden', type=int, nargs='+', default=[2304, 3072])
     parser.add_argument('--num-experts', type=int, nargs='+', default=[384])
     parser.add_argument('--num-topk', type=int, nargs='+', default=[6])
-    parser.add_argument('--num-tokens', type=int, nargs='+', default=[64, 256, 4096, 16384], help='0 tests an empty input')
+    parser.add_argument('--num-tokens', type=int, nargs='+', default=[32, 64, 128, 256, 512, 1024], help='0 tests an empty input')
     parser.add_argument('--num-shared-experts', type=int, nargs='+', default=[1])
     parser.add_argument('--num-max-tokens-per-rank', type=int, nargs='+', default=[None],
                         help='default: actual token count, at least 1')
@@ -452,11 +463,12 @@ if __name__ == '__main__':
     # Test settings
     parser.add_argument('--routing', choices=['uniform', 'skew', 'balanced'], default='uniform',
                         help='routing distribution: uniform (default), skew, or exact balanced routing')
-    parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='auto',
-                        help='override low_latency mode (default: auto)')
+    parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='1',
+                        help='default: low-latency path; use auto or 0 for other paths')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
+    parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
     parser.add_argument('--timer-dir', type=Path,
                         help='collect a separate timer-on invocation per case; write rank-local CSV and JSON here')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
