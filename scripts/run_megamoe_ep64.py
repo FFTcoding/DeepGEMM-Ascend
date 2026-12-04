@@ -8,7 +8,6 @@ import shlex
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 
 
@@ -146,8 +145,17 @@ def main():
         parser.error('check host list, EP size, token count, port, timeout and absolute repo path')
     # Stop peer workers if the controller receives SIGTERM as well as Ctrl-C.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    output = Path(tempfile.mkdtemp(prefix=f'megamoe_ep{len(args.hosts)*args.num_processes}_timer{args.timer}_',
-                                   dir=Path.cwd()))
+    prefix = f'megamoe_ep{len(args.hosts) * args.num_processes}_timer{args.timer}'
+    timestamp = time.strftime('%m%d%H%M')
+    attempt = 1
+    while True:
+        repeat = '' if attempt == 1 else f'_run{attempt}'
+        output = Path.cwd() / f'{prefix}{repeat}_{timestamp}'
+        try:
+            output.mkdir()
+            break
+        except FileExistsError:
+            attempt += 1
     (output / 'config.json').write_text(json.dumps(vars(args), indent=2) + '\n')
     print(output, flush=True)
     launch(args, output)
