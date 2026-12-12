@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cfloat>
+
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_gate.hpp>
 
@@ -7,8 +9,14 @@
 
 namespace deep_gemm::mega_gate {
 
-template <uint32_t SHAPE_N, uint32_t kStride, uint32_t kNumKSplits, uint32_t kUnroll, bool kMaskRows = false>
-__simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __ubuf__ uint32_t* status, uint64_t active_rows = UINT64_MAX) {
+// A non-finite logit is not an error: its score ranks below every finite score, but as a number,
+// so that it stays above the -inf written over a selected entry. Ties, including a row without
+// k finite scores, are broken by the lower expert index.
+constexpr float kNonFiniteRank = -FLT_MAX;
+
+template <uint32_t SHAPE_N, uint32_t kStride, uint32_t kNumKSplits, uint32_t kUnroll, bool kMaskRows = false,
+          bool kRoundLogitsToBf16 = false, bool kSigmoid = false>
+__simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, uint64_t active_rows = UINT64_MAX) {
     constexpr uint32_t kNumVectorElements = asc_get_vf_len() / sizeof(float);
     const auto mask = asc_create_mask_b32(PAT_ALL);
     vector_float one;
@@ -16,10 +24,6 @@ __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __u
     for (uint32_t row_idx = 0; row_idx < num_rows; ++ row_idx) {
         if constexpr (kMaskRows)
             if (not ((active_rows >> row_idx) & 1)) continue;
-        vector_uint32_t errors, zeros, ones;
-        asc_duplicate_scalar(zeros, 0u);
-        asc_duplicate_scalar(ones, 1u);
-        errors = zeros;
         // Bisheng miscompiles the masked-row loop when unrolling an incomplete vector group.
         #pragma clang loop unroll_count(SHAPE_N % (kNumVectorElements * kUnroll) == 0 ? kUnroll : 1)
         for (uint32_t expert_idx = 0; expert_idx < SHAPE_N; expert_idx += kNumVectorElements) {
@@ -33,48 +37,67 @@ __simd_callee__ inline void score(__ubuf__ float* values, uint32_t num_rows, __u
                 asc_loadalign_postupdate(partial, partial_ptr, kStride);
                 asc_add(value, value, partial, mask);
             }
+            // `invalid` is NaN for a non-finite logit and 0 otherwise. It is added back after the
+            // activation, so rounding or the activation cannot turn a non-finite logit finite.
             asc_sub(invalid, value, value, mask);
-            vector_uint32_t bad;
-            vector_bool finite;
-            asc_eq(finite, invalid, invalid, mask);
-            asc_select(bad, zeros, ones, finite);
-            uint32_t count = SHAPE_N - expert_idx;
-            asc_select(bad, bad, zeros, asc_update_mask_b32(count));
-            asc_add(errors, errors, bad, mask);
-            // Same sqrt(log1p(q)/q) polynomial as tile-kernels' Ascend gate.
-            vector_float a, t, p, negative, positive;
-            vector_bool is_positive;
-            asc_gt_scalar(is_positive, value, 0.0f, mask);
-            asc_abs(a, value, mask);
-            asc_mul_scalar(a, a, -0.5f, mask);
-            asc_exp(a, a, mask);
-            asc_mul(t, a, a, mask);
-            asc_sub(t, one, t, mask);
-
-            // Horner evaluation.
-            constexpr float kCoefficients[]{
-                -0.0004226923920214176f, -8.536428504157811e-05f, 0.002192076062783599f,
-                0.000292900949716568f, 0.004986039828509092f, 0.011144610121846199f,
-                0.03287079185247421f, 0.11599518358707428f, 0.8325546383857727f};
-            asc_duplicate_scalar(p, 0.000471802573883906f);
-            #pragma clang loop unroll(full)
-            for (const float c : kCoefficients) {
-                vector_float coefficient;
-                asc_duplicate_scalar(coefficient, c);
-                asc_madd(p, t, coefficient, mask);
+            // Optional bf16 quantization of the summed logit (round-to-nearest-even on the bit
+            // pattern), matching routers whose gate GEMM materializes bf16 logits.
+            if constexpr (kRoundLogitsToBf16) {
+                vector_uint32_t bits, round_up, keep_half;
+                bits = reinterpret_cast<vector_uint32_t&>(value);
+                asc_shiftright_scalar(round_up, bits, 16, mask);
+                asc_duplicate_scalar(keep_half, 1u);
+                asc_and(round_up, round_up, keep_half, mask);
+                asc_add_scalar(round_up, round_up, 0x7FFFu, mask);
+                asc_add(bits, bits, round_up, mask);
+                asc_duplicate_scalar(keep_half, 0xFFFF0000u);
+                asc_and(bits, bits, keep_half, mask);
+                value = reinterpret_cast<vector_float&>(bits);
             }
+            if constexpr (kSigmoid) {
+                // sigmoid(x) = 1 / (1 + exp(-x)), evaluated in exactly this order (hardware exp, add,
+                // div). It reproduces CANN's MoeGatingTopK(norm_type=1) bit for bit, so the expert picks
+                // of the regular router and of the fused gate cannot diverge at near ties. Like in the
+                // op, exp(-x) overflows to inf below x = -88.7 and the score becomes 0.
+                vector_float exp_neg, denominator;
+                asc_mul_scalar(exp_neg, value, -1.0f, mask);
+                asc_exp(exp_neg, exp_neg, mask);
+                asc_add_scalar(denominator, exp_neg, 1.0f, mask);
+                asc_div(value, one, denominator, mask);
+            } else {
+                // Same sqrt(log1p(q)/q) polynomial as tile-kernels' Ascend gate.
+                vector_float a, t, p, negative, positive;
+                vector_bool is_positive;
+                asc_gt_scalar(is_positive, value, 0.0f, mask);
+                asc_abs(a, value, mask);
+                asc_mul_scalar(a, a, -0.5f, mask);
+                asc_exp(a, a, mask);
+                asc_mul(t, a, a, mask);
+                asc_sub(t, one, t, mask);
 
-            asc_mul(negative, a, p, mask);
-            asc_relu(positive, value, mask);
-            asc_mula(positive, negative, negative, mask);
-            asc_sqrt(positive, positive, mask);
-            asc_select(value, positive, negative, is_positive);
+                // Horner evaluation.
+                constexpr float kCoefficients[]{
+                    -0.0004226923920214176f, -8.536428504157811e-05f, 0.002192076062783599f,
+                    0.000292900949716568f, 0.004986039828509092f, 0.011144610121846199f,
+                    0.03287079185247421f, 0.11599518358707428f, 0.8325546383857727f};
+                asc_duplicate_scalar(p, 0.000471802573883906f);
+                #pragma clang loop unroll(full)
+                for (const float c : kCoefficients) {
+                    vector_float coefficient;
+                    asc_duplicate_scalar(coefficient, c);
+                    asc_madd(p, t, coefficient, mask);
+                }
+
+                asc_mul(negative, a, p, mask);
+                asc_relu(positive, value, mask);
+                asc_mula(positive, negative, negative, mask);
+                asc_sqrt(positive, positive, mask);
+                asc_select(value, positive, negative, is_positive);
+            }
             asc_add(value, value, invalid, mask);
             uint32_t remaining = SHAPE_N - expert_idx;
             asc_storealign(values + row_idx * kStride + expert_idx, value, asc_update_mask_b32(remaining));
         }
-        asc_reduce_sum(errors, errors, mask);
-        asc_storealign_1st(status + row_idx, errors);
     }
 }
 
@@ -115,6 +138,7 @@ __simd_callee__ inline vector_int32_t select_topk(
             }
             asc_eq(valid_number, value, value, valid);
             asc_select(value, value, negative_inf, valid_number);
+            asc_max_scalar(value, value, kNonFiniteRank, valid);
             asc_storealign(ranking + offset, value, mask);
             vector_int32_t indices;
             vector_bool better;
@@ -184,6 +208,27 @@ __simd_callee__ inline void store_indices(__ubuf__ int32_t* output, vector_int32
     asc_storealign(output, packed, mask);
 }
 
+// Low words of the per-row (index, high) int64 pairs as a contiguous int32 block. Callers
+// sync the vector pipe first: the pairs were stored by an earlier VF on the same AIV.
+template <uint32_t kNumPhysical, uint32_t kOutputStride>
+__simd_vf__ inline void vf_pack_indices(__ubuf__ int32_t* output, __ubuf__ int32_t* packed, uint32_t num_rows) {
+    constexpr uint32_t kNumElements = asc_get_vf_len() / sizeof(int32_t);
+    static_assert(kNumPhysical > 0 and kNumPhysical <= kNumElements);
+    // `asc_update_mask_b32` takes a non-const lvalue on CANN < 9.3, so the count cannot be the
+    // template constant itself.
+    uint32_t num_physical = kNumPhysical;
+    const auto mask = asc_update_mask_b32(num_physical);
+    vector_uint32_t lanes, offsets;
+    vector_int32_t low;
+    asc_arange(reinterpret_cast<vector_int32_t&>(lanes), 0);
+    asc_mul_scalar(offsets, lanes, 2u, mask);
+    #pragma clang loop unroll(disable)
+    for (uint32_t row_idx = 0; row_idx < num_rows; ++ row_idx) {
+        asc_gather(low, output + row_idx * kOutputStride, offsets, mask);
+        asc_scatter(packed + row_idx * kNumPhysical, low, lanes, mask);
+    }
+}
+
 template <uint32_t kNumCached>
 __simd_callee__ inline void map_experts(
     __ubuf__ int32_t* map, __ubuf__ uint32_t* counts, __ubuf__ layout::GateArgs* args,
@@ -236,13 +281,14 @@ __simd_callee__ inline void map_experts(
 
 template <uint32_t SHAPE_N, uint32_t kNumTopk, uint32_t kNumShared, uint32_t kNumCached,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kFixed,
-          uint32_t kScoreStride = 0, uint32_t kNumKSplits = 1>
+          uint32_t kScoreStride = 0, uint32_t kNumKSplits = 1, bool kRoundLogitsToBf16 = false,
+          bool kSigmoid = false>
 __simd_vf__ inline void vf_gate(
     __ubuf__ float* scores, __ubuf__ float* bias, bool has_bias, __ubuf__ int32_t* output,
     __ubuf__ float* ranking, __ubuf__ int32_t* map, __ubuf__ uint32_t* counts,
     __ubuf__ layout::GateArgs* args, __ubuf__ int64_t* fixed, __ubuf__ uint32_t* status, uint32_t token_idx) {
     if constexpr (kScoreStride != 0) {
-        score<SHAPE_N, kScoreStride, kNumKSplits, 1>(scores, 1, status);
+        score<SHAPE_N, kScoreStride, kNumKSplits, 1, false, kRoundLogitsToBf16, kSigmoid>(scores, 1);
         asc_mem_bar(VST_VLD);
     }
     constexpr uint32_t kNumPhysicalTopk = kNumTopk + kNumShared;
@@ -258,10 +304,6 @@ __simd_vf__ inline void vf_gate(
     vector_uint32_t zeros, errors, missing;
     asc_duplicate_scalar(zeros, 0u);
     errors = missing = zeros;
-    vector_uint32_t recorded;
-    asc_loadalign_brc(recorded, status);
-    count = 1;
-    asc_select(errors, recorded, zeros, asc_update_mask_b32(count));
     vector_int32_t logical = select_topk<SHAPE_N, kNumTopk, kFixed>(scores, bias, has_bias, ranking, fixed, errors);
 
     // Unbiased normalization and shared slots.
@@ -610,6 +652,7 @@ __simd_callee__ inline void scan_experts(
     }
     asc_eq(finite, value, value, valid);
     asc_select(value, value, negative_inf, finite);
+    asc_max_scalar(value, value, kNonFiniteRank, valid);
     asc_add(address, rank_base, expert, mask);
     asc_scatter(ranking, value, address, mask);
     asc_gt(better, value, maximum, mask);
@@ -722,9 +765,6 @@ __simd_callee__ inline void gate_packed(
         }
     }
     vector_bool first;
-    asc_eq_scalar(first, columns, 0u, mask);
-    asc_gather(errors, status, rows, first);
-    asc_select(errors, errors, zeros, first);
     if constexpr (kFixed) {
         vector_uint32_t address, high, bad;
         vector_bool selected, valid;
@@ -859,12 +899,12 @@ __simd_vf__ inline void vf_check_status(__ubuf__ uint32_t* status, uint32_t num_
 template <uint32_t SHAPE_N, uint32_t kNumTopk, uint32_t kNumSharedExperts, uint32_t kNumCachedDuplicates,
           bool kHasBias, bool kHasImageBias, bool kHasMask, bool kHasFixedRouting,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kHasRandomRouting,
-          uint32_t kNumRows, uint32_t kNumKSplits>
+          uint32_t kNumRows, uint32_t kNumKSplits, bool kInt32Ids, bool kRoundLogitsToBf16, bool kSigmoid>
 __simd_vf__ inline void vf_route_packed(uint32_t token_idx, uint32_t num_rows, uint64_t active_rows) {
     constexpr layout::UBLayout ub_layout{
         SHAPE_N, kNumSharedExperts, kNumRows, kNumKSplits, kNumCachedDuplicates,
         kHasImageBias, kHasMask, kHasFixedRouting,
-        kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk};
+        kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk, kInt32Ids};
     constexpr uint32_t kControlWidth = kNumTopk + kNumSharedExperts <= 8 and ub_layout.num_packed_rows == 8 ? 8 : 16;
     constexpr uint32_t kNumControlRows = 64 / kControlWidth;
     const auto rows = reinterpret_cast<__ubuf__ uint32_t*>(ub_layout.row_list);
@@ -876,8 +916,8 @@ __simd_vf__ inline void vf_route_packed(uint32_t token_idx, uint32_t num_rows, u
     const auto ub_map = reinterpret_cast<__ubuf__ int32_t*>(ub_layout.map);
     const auto ub_args = reinterpret_cast<__ubuf__ layout::GateArgs*>(ub_layout.args);
     const auto ub_bias = reinterpret_cast<__ubuf__ float*>(ub_layout.bias);
-    score<SHAPE_N, ub_layout.stride, kNumKSplits, (kNumRows >= 4 and kNumTopk <= 10) ? 2 : 1, true>(
-        reinterpret_cast<__ubuf__ float*>(0), num_rows, ub_status, active_rows);
+    score<SHAPE_N, ub_layout.stride, kNumKSplits, (kNumRows >= 4 and kNumTopk <= 10) ? 2 : 1, true,
+          kRoundLogitsToBf16, kSigmoid>(reinterpret_cast<__ubuf__ float*>(0), num_rows, active_rows);
     asc_mem_bar(VST_VLD);
     #pragma clang loop unroll(full)
     for (uint32_t kind = 0; kind < 5; ++ kind) {
@@ -973,9 +1013,10 @@ __simd_vf__ inline void vf_classify(uint32_t num_rows) {
     }
 }
 
-template <uint32_t SHAPE_N, uint32_t kStride, uint32_t kNumKSplits, uint32_t kUnroll>
-__simd_vf__ inline void vf_score(__ubuf__ float* values, uint32_t num_rows, __ubuf__ uint32_t* status) {
-    score<SHAPE_N, kStride, kNumKSplits, kUnroll>(values, num_rows, status);
+template <uint32_t SHAPE_N, uint32_t kStride, uint32_t kNumKSplits, uint32_t kUnroll, bool kRoundLogitsToBf16 = false,
+          bool kSigmoid = false>
+__simd_vf__ inline void vf_score(__ubuf__ float* values, uint32_t num_rows) {
+    score<SHAPE_N, kStride, kNumKSplits, kUnroll, false, kRoundLogitsToBf16, kSigmoid>(values, num_rows);
 }
 
 template <uint32_t SHAPE_N, uint32_t kNumTopk, uint32_t kNumShared, uint32_t kStride, uint32_t kNumCached,

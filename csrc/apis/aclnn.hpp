@@ -8,7 +8,13 @@
 #include <aclnnop/aclnn_matmul.h>
 #include <aclnnop/aclnn_batch_matmul.h>
 #include <aclnnop/aclnn_addmm.h>
+// `aclnnGemmSyrk` only ships with CANN >= 9.3.0; keep the module buildable on older toolkits.
+#if __has_include(<aclnnop/aclnn_gemm_syrk.h>)
 #include <aclnnop/aclnn_gemm_syrk.h>
+#define DG_HAS_ACLNN_GEMM_SYRK 1
+#else
+#define DG_HAS_ACLNN_GEMM_SYRK 0
+#endif
 
 #include <deep_jit/backend/ascend/driver.hpp>
 #include <deep_jit/utils/exception.hpp>
@@ -263,6 +269,9 @@ inline constexpr auto aclnn_bf16_gemm_tt = aclnn_bf16_gemm<true, false>;
 
 // D = A @ A.mT for BF16 A and D, with either 2D or batched 3D tensors.
 static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
+#if !DG_HAS_ACLNN_GEMM_SYRK
+    DJ_PANIC("deep_gemm.batched_syrk requires aclnnGemmSyrk (CANN >= 9.3.0)");
+#else
     DJ_HOST_ASSERT(a.dim() == 2 or a.dim() == 3);
     DJ_HOST_ASSERT(d.dim() == a.dim());
     DJ_HOST_ASSERT(a.scalar_type() == torch::kBFloat16);
@@ -301,6 +310,7 @@ static void batched_syrk(const torch::Tensor& a, const torch::Tensor& d) {
     // to avoid incorrect results from expressions such as 0 * NaN.
     d.zero_();
     DJ_ACL_CHECK(aclnnGemmSyrk(ws_ptr, ws_size, executor, get_current_npu_stream()));
+#endif
 }
 
 static void batched_symm(const torch::Tensor& a, const torch::Tensor& b, const torch::Tensor& d) {

@@ -28,7 +28,8 @@ template <uint32_t SHAPE_N, uint32_t SHAPE_K,
           uint32_t kNumTopk, uint32_t kNumSharedExperts, uint32_t kNumCachedDuplicates,
           bool kHasBias, bool kHasImageBias, bool kHasMask, bool kHasFixedRouting,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kHasRandomRouting,
-          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline>
+          uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline,
+          bool kInt32Ids, bool kRoundLogitsToBf16, bool kSigmoid>
 __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
     asc_init();
 
@@ -42,6 +43,8 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
     static_assert(kNumL1Stages > 0 and kNumL1Stages <= 8 and kNumL0Stages > 0 and kNumL0Stages <= 8);
     static_assert(BLOCK_M % MAD_M == 0 and BLOCK_N % MAD_N == 0 and BLOCK_K % MAD_K == 0);
     static_assert(kNumRows > 0 and kNumKSplits > 0);
+    // int32 ids drop the 64-bit (logical, replica) entries the uncached-replica fix-up edits.
+    static_assert(not kInt32Ids or not kHasPhysicalMap);
 
     // The launcher specializes whether the task count exceeds one wave.
     const sched::Scheduler<SHAPE_N, BLOCK_M, BLOCK_N, kNumKSplits, kPipeline> scheduler{shape_m};
@@ -56,7 +59,7 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
         constexpr layout::UBLayout ub_layout{
             SHAPE_N, kNumSharedExperts, kNumRows, kNumKSplits, kNumCachedDuplicates,
             kHasImageBias, kHasMask, kHasFixedRouting,
-            kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk};
+            kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk, kInt32Ids};
         static_assert(ub_layout.num_bytes <= UBSizeBytes);
         // Single-wave staging overlaps FIX to UB with the paired AIV stores to GM.
         constexpr bool kUseFixStaging = layout::use_fix_staging(BLOCK_M, BLOCK_N, MAD_M, MAD_N, ub_layout.num_bytes, kPipeline);
@@ -169,7 +172,7 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
         constexpr layout::UBLayout ub_layout{
             SHAPE_N, kNumSharedExperts, kNumRows, kNumKSplits, kNumCachedDuplicates,
             kHasImageBias, kHasMask, kHasFixedRouting,
-            kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk};
+            kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting, asc_get_vf_len(), kNumTopk, kInt32Ids};
         static_assert(ub_layout.num_bytes <= UBSizeBytes);
         constexpr ub_ptr<float> scores(kNumRows, ub_layout.stride);
         const auto ub_selected = reinterpret_cast<__ubuf__ int32_t*>(ub_layout.selected);
@@ -305,7 +308,8 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                 if constexpr (ub_layout.num_row_list_bytes == 0 and not kFuseScore) {
                     if (need_scores) {
                         vf_score<SHAPE_N, ub_layout.stride, kNumKSplits,
-                                 (kNumRows >= 4 and kNumTopk <= 10) ? 2 : 1>(scores.ptr(), num_rows, ub_status);
+                                 (kNumRows >= 4 and kNumTopk <= 10) ? 2 : 1, kRoundLogitsToBf16, kSigmoid>(
+                            scores.ptr(), num_rows);
                         asc_sync_pipe(PIPE_V);
                     }
                 }
@@ -323,7 +327,7 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                     vf_route_packed<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
                                     kHasBias, kHasImageBias, kHasMask, kHasFixedRouting,
                                     kHasPhysicalMap, kHasUnmappedOutput, kHasRandomRouting,
-                                    kNumRows, kNumKSplits>(token_idx, num_rows, active_rows);
+                                    kNumRows, kNumKSplits, kInt32Ids, kRoundLogitsToBf16, kSigmoid>(token_idx, num_rows, active_rows);
                 } else {
                     for (uint32_t row_idx = 0; row_idx < num_rows; row_idx += ub_layout.num_packed_rows) {
                         const auto output = ub_selected + row_idx * ub_layout.output_stride / sizeof(int32_t);
@@ -356,7 +360,7 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                             else
                                 vf_gate<SHAPE_N, kNumTopk, kNumSharedExperts, kNumCachedDuplicates,
                                         kHasPhysicalMap, kHasUnmappedOutput, false,
-                                        kFuseScore ? ub_layout.stride : 0, kNumKSplits>(
+                                        kFuseScore ? ub_layout.stride : 0, kNumKSplits, kRoundLogitsToBf16, kSigmoid>(
                                     scores.ptr() + row_idx * ub_layout.stride, row_bias, kHasBias or image, output, ub_ranking, ub_map,
                                     reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args, nullptr,
                                     ub_status + row_idx, token_idx + row_idx);
@@ -365,6 +369,12 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                 }
                 if constexpr (kNumRows >= 4 and (kNumCachedDuplicates != 0 or not kHasPhysicalMap))
                     vf_check_status(ub_status, num_rows);
+                if constexpr (kInt32Ids) {
+                    // The routing VF stored the pairs on this pipe; drain it before reading them back.
+                    asc_sync_pipe(PIPE_V);
+                    vf_pack_indices<kNumTopk + kNumSharedExperts, ub_layout.output_stride / sizeof(int32_t)>(
+                        ub_selected, reinterpret_cast<__ubuf__ int32_t*>(ub_layout.packed_offset), num_rows);
+                }
                 notify<PIPE_V, PIPE_S>(kResultReady);
                 wait<PIPE_V, PIPE_S>(kResultReady);
                 if constexpr (kNumRows >= 4 and (kNumCachedDuplicates != 0 or not kHasPhysicalMap)) {
@@ -403,13 +413,21 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                 }
                 notify<PIPE_S, PIPE_MTE3>(kResultFull);
                 wait<PIPE_S, PIPE_MTE3>(kResultFull);
-                constexpr ub_ptr<int32_t> indices(kNumRows, ub_layout.output_stride / sizeof(int32_t), ub_layout.selected);
                 constexpr ub_ptr<float> weights(
                     kNumRows, ub_layout.output_stride / sizeof(float), ub_layout.selected + ub_layout.weights_offset);
-                copy_ub_to_gm(
-                    reinterpret_cast<__gm__ int32_t*>(args.topk_idx + uint64_t(token_idx) * (kNumTopk + kNumSharedExperts)),
-                    indices, num_rows, 2 * (kNumTopk + kNumSharedExperts),
-                    (kNumTopk + kNumSharedExperts) * sizeof(int64_t));
+                if constexpr (kInt32Ids) {
+                    constexpr ub_ptr<int32_t> packed(kNumRows, kNumTopk + kNumSharedExperts, ub_layout.packed_offset);
+                    copy_ub_to_gm(reinterpret_cast<__gm__ int32_t*>(args.topk_idx) +
+                                      uint64_t(token_idx) * (kNumTopk + kNumSharedExperts),
+                                  packed, num_rows, kNumTopk + kNumSharedExperts,
+                                  (kNumTopk + kNumSharedExperts) * sizeof(int32_t));
+                } else {
+                    constexpr ub_ptr<int32_t> indices(kNumRows, ub_layout.output_stride / sizeof(int32_t), ub_layout.selected);
+                    copy_ub_to_gm(
+                        reinterpret_cast<__gm__ int32_t*>(args.topk_idx + uint64_t(token_idx) * (kNumTopk + kNumSharedExperts)),
+                        indices, num_rows, 2 * (kNumTopk + kNumSharedExperts),
+                        (kNumTopk + kNumSharedExperts) * sizeof(int64_t));
+                }
                 copy_ub_to_gm(args.topk_weights + uint64_t(token_idx) * (kNumTopk + kNumSharedExperts), weights,
                               num_rows, kNumTopk + kNumSharedExperts, (kNumTopk + kNumSharedExperts) * sizeof(float));
                 if constexpr (kHasUnmappedOutput) {

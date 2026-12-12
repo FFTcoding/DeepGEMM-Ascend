@@ -25,12 +25,13 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     const std::optional<torch::Tensor>& image_token_mask, const std::optional<torch::Tensor>& fix_routing_mask,
     const std::optional<torch::Tensor>& to_physical_map, const std::optional<torch::Tensor>& logical_count,
     const std::optional<torch::Tensor>& unmapped_topk_idx, const std::optional<torch::Tensor>& force_random,
-    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out) {
+    const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out,
+    const std::string& ids_dtype, bool round_logits_to_bf16) {
     // Config checks
     DJ_HOST_ASSERT(x.dim() == 2 and weight.dim() == 2);
     DJ_HOST_ASSERT(x.device().type() == c10::DeviceType::PrivateUse1 or (runtime->get_dry_run() and x.is_meta()));
     const auto m = x.size(0), k = x.size(1), n = weight.size(0);
-    DJ_HOST_ASSERT(m <= layout::kNumMaxTokens and k > 0 and k % 128 == 0 and n > 0 and n <= 512 and n % 4 == 0);
+    DJ_HOST_ASSERT(m <= layout::kNumMaxTokens and k > 0 and k % 128 == 0 and n > 0 and n <= layout::kNumMaxExperts and n % 4 == 0);
     const auto check_tensor = [&](const torch::Tensor& tensor, torch::ScalarType dtype, at::IntArrayRef shape, bool dense = true) {
         DJ_HOST_ASSERT(tensor.device() == x.device());
         DJ_HOST_ASSERT(tensor.scalar_type() == dtype and tensor.sizes() == shape);
@@ -39,7 +40,10 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     check_tensor(x, torch::kBFloat16, {m, k});
     check_tensor(weight, torch::kBFloat16, {n, k});
     DJ_HOST_ASSERT(num_topk > 0 and num_topk <= n and num_topk <= 32 and ep_rank >= 0 and std::isfinite(routed_scaling_factor));
-    DJ_HOST_ASSERT(scoring_func == "sqrtsoftplus");
+    // "sigmoid": scores sigmoid(x), top-k over scores + bias, weights the unbiased scores renormalized
+    // (GLM noaux_tc routers). "sqrtsoftplus": the same with sqrt(softplus(x)) (DeepSeek).
+    DJ_HOST_ASSERT(scoring_func == "sqrtsoftplus" or scoring_func == "sigmoid");
+    const bool sigmoid_scoring = scoring_func == "sigmoid";
     if (not use_shared_as_routed) {
         num_shared_experts = 0;
     } else {
@@ -48,6 +52,8 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     }
     const uint32_t num_physical_topk = num_topk + num_shared_experts;
     DJ_HOST_ASSERT(num_physical_topk <= 32);
+    DJ_HOST_ASSERT(ids_dtype == "int64" or ids_dtype == "int32");
+    const bool int32_ids = ids_dtype == "int32";
 
     // Optional routing inputs
     for (const auto& tensor : {mask, image_token_mask, fix_routing_mask, force_random})
@@ -69,13 +75,15 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     }
 
     // Output tensors
+    // int32 ids are stored as whole 32-byte rows and skip the 64-bit replica fix-up.
+    DJ_HOST_ASSERT(not int32_ids or (num_physical_topk % 8 == 0 and not to_physical_map.has_value()));
     torch::Tensor topk_idx, topk_weights;
     if (out.has_value()) {
         std::tie(topk_idx, topk_weights) = *out;
-        check_tensor(topk_idx, torch::kLong, {m, num_physical_topk});
+        check_tensor(topk_idx, int32_ids ? torch::kInt : torch::kLong, {m, num_physical_topk});
         check_tensor(topk_weights, torch::kFloat, {m, num_physical_topk});
     } else {
-        topk_idx = torch::empty({m, num_physical_topk}, x.options().dtype(torch::kInt64));
+        topk_idx = torch::empty({m, num_physical_topk}, x.options().dtype(int32_ids ? torch::kInt : torch::kInt64));
         topk_weights = torch::empty({m, num_physical_topk}, x.options().dtype(torch::kFloat32));
     }
     if (m == 0)
@@ -89,8 +97,8 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     // Fix the lane width of each token's weight reduction, including partially filled batches.
     const uint32_t num_fixed_rows = runtime->get_deterministic_algorithms()
         ? layout::get_num_packed_rows(8, num_physical_topk, simple_routing) : 0;
-    const auto key = std::format("{}/{}/{}/{}/{}/{}/{}/{}", m, n, k, num_topk, num_shared_experts,
-                                 runtime->get_num_sms(), simple_routing, num_fixed_rows);
+    const auto key = std::format("{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}", m, n, k, num_topk, num_shared_experts,
+                                 runtime->get_num_sms(), simple_routing, num_fixed_rows, int32_ids, round_logits_to_bf16, sigmoid_scoring);
     const auto cached = configs.get_or_create(key, [&] {
         return std::make_shared<Config>(get_mega_gate_config(m, n, k, num_topk, num_shared_experts, simple_routing, num_fixed_rows));
     });
@@ -130,6 +138,9 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
         .has_physical_map = to_physical_map.has_value(),
         .has_unmapped_output = unmapped_topk_idx.has_value(),
         .has_random_routing = force_random.has_value(),
+        .int32_ids = int32_ids,
+        .round_logits_to_bf16 = round_logits_to_bf16,
+        .sigmoid_scoring = sigmoid_scoring,
     });
     return {topk_idx, topk_weights};
 }
@@ -142,7 +153,8 @@ static void register_apis(py::module_& m) {
           py::arg("image_bias") = std::nullopt, py::arg("image_token_mask") = std::nullopt,
           py::arg("fix_routing_mask") = std::nullopt, py::arg("to_physical_map") = std::nullopt,
           py::arg("logical_count") = std::nullopt, py::arg("unmapped_topk_idx") = std::nullopt,
-          py::arg("force_random") = std::nullopt, py::arg("out") = std::nullopt);
+          py::arg("force_random") = std::nullopt, py::arg("out") = std::nullopt,
+          py::arg("ids_dtype") = "int64", py::arg("round_logits_to_bf16") = false);
 }
 
 } // namespace deep_gemm::mega_gate

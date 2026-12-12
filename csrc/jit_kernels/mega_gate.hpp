@@ -24,6 +24,7 @@ struct MegaGateArgs {
     uint32_t num_topk, num_shared_experts, num_k_splits, num_fixed_rows;
     bool has_bias, has_image_bias, has_mask, has_fixed_routing;
     bool has_physical_map, has_unmapped_output, has_random_routing;
+    bool int32_ids, round_logits_to_bf16, sigmoid_scoring;
 };
 
 static void launch_mega_gate(const MegaGateArgs& args) {
@@ -40,7 +41,7 @@ static void launch_mega_gate(const MegaGateArgs& args) {
     const uint32_t num_tasks_per_row = ceil_div(args.num_experts, config.block_n) * args.num_k_splits;
     const bool pipeline = uint64_t(ceil_div(args.num_tokens, config.block_m)) * num_tasks_per_row > num_ai_cores;
     const uint32_t num_wave_tokens = std::min(args.num_tokens, ceil_div(num_ai_cores, num_tasks_per_row) * config.block_m);
-    const uint32_t num_rows = args.num_fixed_rows ? args.num_fixed_rows :
+    uint32_t num_rows = args.num_fixed_rows ? args.num_fixed_rows :
         std::min(64u / args.num_k_splits, ceil_div(num_wave_tokens, 2 * num_ai_cores));
 
     // Prefer one wide MAD_N tile (fewer FIX output tiles) when L0B can still double-buffer it.
@@ -54,17 +55,25 @@ static void launch_mega_gate(const MegaGateArgs& args) {
 
     // Every VF is compiled with zero stack; the remaining UB can cache the physical map.
     const uint32_t num_vector_bytes = get_hw_desc().vector_reg_bytes;
-    const mega_gate::layout::UBLayout cached_layout{
-        args.num_experts, args.num_shared_experts, num_rows, args.num_k_splits,
-        gate.num_duplicate_experts, has_image_bias, has_mask, has_fixed_routing,
-        has_physical_map, has_unmapped_output, has_random_routing, num_vector_bytes, args.num_topk};
-    const uint32_t num_cached_duplicates = cached_layout.num_bytes <= UBSizeBytes ? gate.num_duplicate_experts : 0;
-    const mega_gate::layout::UBLayout ub_layout{
-        args.num_experts, args.num_shared_experts, num_rows, args.num_k_splits,
-        num_cached_duplicates, has_image_bias, has_mask, has_fixed_routing,
-        has_physical_map, has_unmapped_output, has_random_routing, num_vector_bytes, args.num_topk};
-    const uint64_t num_ubuf_bytes = mega_gate::layout::fix_staging_bytes(
-        config.block_m, config.block_n, config.mad_m, mad_n, ub_layout.num_bytes, pipeline);
+    const auto make_layout = [&](uint32_t rows, uint32_t num_cached) {
+        return mega_gate::layout::UBLayout{
+            args.num_experts, args.num_shared_experts, rows, args.num_k_splits,
+            num_cached, has_image_bias, has_mask, has_fixed_routing,
+            has_physical_map, has_unmapped_output, has_random_routing, num_vector_bytes, args.num_topk,
+            args.int32_ids};
+    };
+    const uint32_t num_cached_duplicates =
+        make_layout(num_rows, gate.num_duplicate_experts).num_bytes <= UBSizeBytes ? gate.num_duplicate_experts : 0;
+    const auto ub_bytes = [&](uint32_t rows) {
+        return mega_gate::layout::fix_staging_bytes(
+            config.block_m, config.block_n, config.mad_m, mad_n, make_layout(rows, num_cached_duplicates).num_bytes, pipeline);
+    };
+    // The per-AIV score block grows with the expert count times the row batch: keep the
+    // heuristic's batch only while it fits the UB. The fixed-row (deterministic) batch is kept.
+    if (args.num_fixed_rows == 0)
+        while (num_rows > 1 and ub_bytes(num_rows) > UBSizeBytes) -- num_rows;
+    const mega_gate::layout::UBLayout ub_layout = make_layout(num_rows, num_cached_duplicates);
+    const uint64_t num_ubuf_bytes = ub_bytes(num_rows);
     DJ_HOST_ASSERT(num_ubuf_bytes <= UBSizeBytes);
 
     const auto code = std::format(R"(
@@ -79,6 +88,7 @@ static void __instantiate() {{
         {}, {},
         {}, {}, {},
         {}, {}, {}, {}, {}, {}, {},
+        {}, {}, {},
         {}, {}, {}>);
 }}
 
@@ -90,7 +100,8 @@ static void __instantiate() {{
         config.l2_ctrl_a, config.l2_ctrl_b,
         args.num_topk, args.num_shared_experts, num_cached_duplicates,
         has_bias, has_image_bias, has_mask, has_fixed_routing,
-        has_physical_map, has_unmapped_output, has_random_routing, num_rows, args.num_k_splits, pipeline);
+        has_physical_map, has_unmapped_output, has_random_routing, num_rows, args.num_k_splits, pipeline,
+        args.int32_ids, args.round_logits_to_bf16, args.sigmoid_scoring);
     // Bisheng 15 VF-call loop specialization allocates a stack for the single-row gate.
     const deep_jit::Ascend::CompilerOptions compiler_options{
         .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"}};

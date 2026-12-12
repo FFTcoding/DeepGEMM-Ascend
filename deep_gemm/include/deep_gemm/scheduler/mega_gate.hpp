@@ -28,7 +28,8 @@ struct Scheduler {
             return;
         }
 
-        // At most one N group fits: N <= 512, BLOCK_N >= 16, and a single wave has <= 32 tasks.
+        // The swizzle needs exactly one N group per single wave (kNumNBlocks == 32 / kGroupM,
+        // e.g. N <= 512 with BLOCK_N >= 16); other expert counts keep the linear group order.
         const uint32_t group_idx = block_idx / (kGroupM * kNumNBlocks);
         const uint32_t local_idx = block_idx % (kGroupM * kNumNBlocks);
         const uint32_t m_idx_in_group = local_idx % kGroupM;

@@ -5,6 +5,9 @@
 namespace deep_gemm::mega_gate::layout {
 
 constexpr uint32_t kNumMaxTokens = 1u << 20;
+// Routing N is looped over by SHAPE_N; the bound keeps one split-K score row
+// (num_rows * num_k_splits * stride) and the bias copies inside the 256 KB UB.
+constexpr uint32_t kNumMaxExperts = 1024;
 
 struct GateArgs {
     __gm__ float* bias;
@@ -45,6 +48,8 @@ struct UBLayout {
     bool has_image_bias, has_mask, has_fixed_routing;
     bool has_physical_map, has_unmapped_output, has_random_routing;
     uint32_t num_vector_bytes, num_topk;
+    // The (index, high) pairs are compressed to int32 indices right before the GM store.
+    bool has_int32_ids = false;
 
     const uint32_t stride = aligned(num_experts, FRAC_MN);
     const uint32_t num_physical_topk = num_topk + num_shared_experts;
@@ -75,7 +80,9 @@ struct UBLayout {
     const uint64_t counts = map + aligned(uint64_t(num_experts + num_shared_experts) * num_cached_duplicates, FRAC_MN) * sizeof(int32_t);
     const uint64_t bias = counts + (has_physical_map ? aligned(num_experts + num_shared_experts, FRAC_MN) * sizeof(int32_t) : 0);
     const uint64_t args = bias + 2 * stride * sizeof(float);
-    const uint64_t num_bytes = args + aligned(sizeof(GateArgs), 32u);
+    const uint64_t packed_offset = args + aligned(sizeof(GateArgs), 32u);
+    const uint64_t num_bytes = packed_offset +
+        (has_int32_ids ? aligned(uint64_t(num_rows) * num_physical_topk * sizeof(int32_t), 32u) : 0u);
 };
 
 // AIC FIX staging: L0C -> UB (dual-DST M-split) -> GM, done by the two AIVs.

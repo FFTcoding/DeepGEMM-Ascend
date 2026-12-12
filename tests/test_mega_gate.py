@@ -25,6 +25,7 @@ def enumerate_perf_cases():
         (128, 4096, 256), (8192, 4352, 264), (4200, 7168, 256), (8192, 7168, 256),
         (128, 7168, 512), (8192, 4096, 512), (32768, 7168, 512),
         (32768, 4096, 512), (128, 7296, 384),
+        (1, 7168, 576), (5, 7168, 576), (128, 7168, 576), (4096, 7168, 576),
     )
 
 
@@ -106,6 +107,111 @@ def check_correctness(outputs, logits, inputs):
     return diff
 
 
+def check_large_expert_gate(num_tokens: int, num_experts: int = 576, hidden: int = 7168, num_topk: int = 8,
+                            scoring_func: str = 'sqrtsoftplus') -> float:
+    """GLM-5.5 routing shape: int32 ids with bf16-rounded logits, plus the padded-row mask.
+    Integer operands keep the fp32 logits exact, so the kernel and the reference round the
+    same values to bf16 whatever their accumulation order.
+    scoring_func='sigmoid' is the GLM-CSA noaux_tc router; its reference is evaluated as
+    1 / (1 + exp(-x)), the instruction order of CANN's MoeGatingTopK(norm_type=1)."""
+    x = torch.randint(-2, 3, (num_tokens, hidden)).to(torch.bfloat16).to('npu')
+    weight = torch.randint(-2, 3, (num_experts, hidden)).to(torch.bfloat16).to('npu')
+    bias = torch.randn((num_experts,), dtype=torch.float32, device='npu')
+    logits = run_reference_gemm(dict(x=x, weight=weight)).bfloat16().float()
+    scores = F.softplus(logits).sqrt() if scoring_func == 'sqrtsoftplus' else 1 / (1 + torch.exp(-logits))
+    ranking = scores + bias
+    args = (weight, num_topk, False, 0, 2.5, 0)
+    options = dict(bias=bias, scoring_func=scoring_func)
+
+    def check(ids: torch.Tensor, weights: torch.Tensor, num_rows: int) -> float:
+        assert ids.shape == weights.shape == (num_rows, num_topk) and weights.dtype == torch.float32
+        assert torch.all((ids >= 0) & (ids < num_experts)).item()
+        sorted_ids = ids.sort(dim=1).values
+        assert torch.all(sorted_ids[:, 1:] != sorted_ids[:, :-1]).item()
+        # Tied experts may differ; compare ranking values, as check_correctness does.
+        selected_ranking = ranking[:num_rows].gather(1, ids.long()).sort(dim=1, descending=True).values
+        reference_ranking = ranking[:num_rows].topk(num_topk, dim=1).values
+        tolerance = 1e-5 + 1e-5 * ranking[:num_rows].abs().amax(dim=1, keepdim=True)
+        assert torch.all((selected_ranking - reference_ranking).abs() <= tolerance).item()
+        selected_scores = scores[:num_rows].gather(1, ids.long())
+        ref_weights = selected_scores / (selected_scores.sum(dim=1, keepdim=True) + 1e-20) * 2.5
+        diff = calc_diff(weights, ref_weights)
+        assert diff < 1e-11, f'{diff=}'
+        return diff
+
+    ids, weights = deep_gemm.bf16_mega_gate(x, *args, **options, ids_dtype='int32', round_logits_to_bf16=True)
+    assert ids.dtype == torch.int32
+    diff = check(ids, weights, num_tokens)
+    # The default int64 layout carries the same routing.
+    ids64, _ = deep_gemm.bf16_mega_gate(x, *args, **options, ids_dtype='int64', round_logits_to_bf16=True)
+    assert ids64.dtype == torch.int64 and torch.equal(ids64, ids.long())
+    if num_tokens > 1:
+        mask = torch.ones(num_tokens, dtype=torch.bool, device='npu')
+        mask[-1] = False
+        masked_ids, masked_weights = deep_gemm.bf16_mega_gate(
+            x, *args, **options, mask=mask, ids_dtype='int32', round_logits_to_bf16=True)
+        check(masked_ids[:-1], masked_weights[:-1], num_tokens - 1)
+        assert torch.all(masked_ids[-1] == -1).item() and torch.all(masked_weights[-1] == 0).item()
+    return diff
+
+
+def check_non_finite_gate(num_tokens: int, num_experts: int = 576, hidden: int = 7168, num_topk: int = 8,
+                          scoring_func: str = 'sigmoid', num_finite: int = 3, ids_dtype: str = 'int32') -> None:
+    """Non-finite logits are routed, not trapped (the graph-capture warm-ups of a server feed such rows).
+    The rows of `x` from num_tokens // 2 on are all NaN, so every logit of theirs is NaN; the weight rows
+    from `num_finite` on are NaN, so every row has `num_finite` finite logits, fewer than num_topk.
+    A non-finite score ranks below every finite one and ties go to the lower expert index, so the ids are
+    num_topk distinct experts in range. The weights of a row with a non-finite pick are NaN: its
+    renormalized scores."""
+    gen = torch.Generator().manual_seed(num_tokens)
+    x = torch.randn((num_tokens, hidden), generator=gen).to(torch.bfloat16)
+    x[num_tokens // 2:] = float('nan')
+    weight = torch.randn((num_experts, hidden), generator=gen).to(torch.bfloat16).mul_(hidden ** -0.5)
+    weight[num_finite:] = float('nan')
+    bias = torch.randn((num_experts,), generator=gen)
+    ids, weights = deep_gemm.bf16_mega_gate(
+        x.to('npu'), weight.to('npu'), num_topk, False, 0, 2.5, 0, scoring_func=scoring_func,
+        bias=bias.to('npu'), ids_dtype=ids_dtype, round_logits_to_bf16=True)
+    ids = ids.cpu().long()
+    assert ids.shape == weights.shape == (num_tokens, num_topk) and weights.dtype == torch.float32
+    assert torch.all((ids >= 0) & (ids < num_experts)).item()
+    sorted_ids = ids.sort(dim=1).values
+    assert torch.all(sorted_ids[:, 1:] != sorted_ids[:, :-1]).item(), 'duplicate experts'
+    # The finite experts come first, in score order (compared as a set); then the non-finite ones in index order.
+    assert torch.equal(ids[:, :num_finite].sort(dim=1).values, torch.arange(num_finite).expand(num_tokens, -1))
+    assert torch.equal(ids[:, num_finite:], torch.arange(num_finite, num_topk).expand(num_tokens, -1))
+    # A row without any finite logit gets the first num_topk experts.
+    all_nan = torch.arange(num_tokens) >= num_tokens // 2
+    assert torch.equal(ids[all_nan], torch.arange(num_topk).expand(int(all_nan.sum()), -1))
+    assert torch.isnan(weights.cpu()).all().item(), 'a non-finite pick must keep NaN weights'
+
+
+@torch.no_grad()
+def test_mega_gate_non_finite() -> None:
+    disable_cpu_fallback()
+    print('Testing Mega Gate with non-finite logits:')
+    for scoring_func in ('sqrtsoftplus', 'sigmoid'):
+        for num_tokens in (1, 5, 16, 80):
+            check_non_finite_gate(num_tokens, scoring_func=scoring_func)
+            print(f' > T={num_tokens:5}, E= 576, H=7168, topk=8, {scoring_func}: all-NaN rows and rows with 3 finite logits '
+                  f'are routed to distinct experts', flush=True)
+    check_non_finite_gate(16, scoring_func='sigmoid', ids_dtype='int64')
+    print(' > T=   16, int64 ids: the same')
+    print()
+
+
+@torch.no_grad()
+def test_mega_gate_large_experts() -> None:
+    disable_cpu_fallback()
+    torch.manual_seed(0)
+    print('Testing Mega Gate with 576 experts (GLM-5.5 gate):')
+    for scoring_func in ('sqrtsoftplus', 'sigmoid'):
+        for num_tokens in (1, 5, 8, 24, 128, 1024, 4096):
+            diff = check_large_expert_gate(num_tokens, scoring_func=scoring_func)
+            print(f' > T={num_tokens:5}, E= 576, H=7168, topk=8, {scoring_func}: int32 ids + bf16 logits, diff {diff:.1e}', flush=True)
+    print()
+
+
 @torch.no_grad()
 def test_mega_gate(skip_prof: bool = False) -> None:
     disable_cpu_fallback()
@@ -156,4 +262,6 @@ def test_mega_gate(skip_prof: bool = False) -> None:
 
 
 if __name__ == '__main__':
+    test_mega_gate_large_experts()
+    test_mega_gate_non_finite()
     test_mega_gate()
