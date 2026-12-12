@@ -25,6 +25,7 @@ struct MegaGateArgs {
     bool has_bias, has_image_bias, has_mask, has_fixed_routing;
     bool has_physical_map, has_unmapped_output, has_random_routing;
     bool int32_ids, round_logits_to_bf16, sigmoid_scoring;
+    bool has_num_non_padded;  // Ascend: fuse padded-row weight zeroing into the gate kernel
 };
 
 static void launch_mega_gate(const MegaGateArgs& args) {
@@ -89,7 +90,8 @@ static void __instantiate() {{
         {}, {}, {},
         {}, {}, {}, {}, {}, {}, {},
         {}, {}, {},
-        {}, {}, {}>);
+        {}, {}, {},
+        {}>);
 }}
 
 )",
@@ -101,7 +103,8 @@ static void __instantiate() {{
         args.num_topk, args.num_shared_experts, num_cached_duplicates,
         has_bias, has_image_bias, has_mask, has_fixed_routing,
         has_physical_map, has_unmapped_output, has_random_routing, num_rows, args.num_k_splits, pipeline,
-        args.int32_ids, args.round_logits_to_bf16, args.sigmoid_scoring);
+        args.int32_ids, args.round_logits_to_bf16, args.sigmoid_scoring,
+        args.has_num_non_padded);
     // Bisheng 15 VF-call loop specialization allocates a stack for the single-row gate.
     const deep_jit::Ascend::CompilerOptions compiler_options{
         .extra_bisheng_flags = {"-fno-fast-math", "-mllvm", "-cce-loop-vfcall-specialization=false"}};

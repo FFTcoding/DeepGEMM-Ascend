@@ -29,7 +29,8 @@ template <uint32_t SHAPE_N, uint32_t SHAPE_K,
           bool kHasBias, bool kHasImageBias, bool kHasMask, bool kHasFixedRouting,
           bool kHasPhysicalMap, bool kHasUnmappedOutput, bool kHasRandomRouting,
           uint32_t kNumRows, uint32_t kNumKSplits, bool kPipeline,
-          bool kInt32Ids, bool kRoundLogitsToBf16, bool kSigmoid>
+          bool kInt32Ids, bool kRoundLogitsToBf16, bool kSigmoid,
+          bool kHasNumNonPadded = false>
 __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
     asc_init();
 
@@ -196,6 +197,16 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
             ub_args->num_duplicate_experts = args.num_duplicate_experts;
             ub_args->ep_rank = args.ep_rank;
             ub_args->routed_scaling_factor = args.routed_scaling_factor;
+            // Ascend padding fusion: dereference the device scalar once on the AIC and
+            // stash it in UB for the AIV row loop. nullptr => all rows valid (UINT32_MAX).
+            if constexpr (kHasNumNonPadded) {
+                ub_args->num_token_non_padded_val =
+                    (args.num_token_non_padded != nullptr)
+                        ? *args.num_token_non_padded
+                        : 0xFFFFFFFFu;
+            } else {
+                ub_args->num_token_non_padded_val = 0xFFFFFFFFu;
+            }
             notify<PIPE_S, PIPE_V>(kArgsFull);
             wait<PIPE_S, PIPE_V>(kArgsFull);
         }
@@ -364,6 +375,17 @@ __global__ __mix__(1, 2) void mega_gate_impl(layout::KernelArgs<bfloat16_t>) {
                                     scores.ptr() + row_idx * ub_layout.stride, row_bias, kHasBias or image, output, ub_ranking, ub_map,
                                     reinterpret_cast<__ubuf__ uint32_t*>(ub_counts), ub_args, nullptr,
                                     ub_status + row_idx, token_idx + row_idx);
+                        }
+                        // Ascend padding fusion: after the gate computed valid expert ids for this
+                        // row, zero its weights in-kernel if it is a graph-padding row. Keeping the
+                        // ids valid is required — MC2 dispatch ingests them even when the weight is
+                        // zero, so we cannot skip vf_gate and leave UB garbage (would OOB the expert
+                        // weight buffer). kZeroWeightsOnly overwrites weights + status only.
+                        if constexpr (kHasNumNonPadded and ub_layout.num_packed_rows == 1) {
+                            if (token_idx + row_idx >= ub_args->num_token_non_padded_val) {
+                                vf_masked<kNumTopk, kNumSharedExperts, kHasUnmappedOutput, /*kZeroWeightsOnly=*/true>(
+                                    output, ub_status + row_idx);
+                            }
                         }
                     }
                 }

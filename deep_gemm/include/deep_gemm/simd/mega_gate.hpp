@@ -341,19 +341,25 @@ __simd_vf__ inline void vf_gate(
     asc_storealign_1st(status, errors);
 }
 
-template <uint32_t kNumTopk, uint32_t kNumShared, bool kHasUnmappedOutput>
+template <uint32_t kNumTopk, uint32_t kNumShared, bool kHasUnmappedOutput,
+          bool kZeroWeightsOnly = false>
 __simd_vf__ inline void vf_masked(__ubuf__ int32_t* output, __ubuf__ uint32_t* status) {
     constexpr uint32_t kNumPhysicalTopk = kNumTopk + kNumShared;
     constexpr uint32_t kWeightsOffset = aligned(kNumPhysicalTopk * sizeof(int64_t), 32u) / sizeof(float);
     constexpr uint32_t kLogicalOffset = kWeightsOffset + aligned(kNumPhysicalTopk * sizeof(float), 32u) / sizeof(float);
     vector_int32_t invalid, zeros;
-    asc_duplicate_scalar(invalid, -1);
     asc_duplicate_scalar(zeros, 0);
-    uint32_t count = 2 * kNumPhysicalTopk;
-    asc_storealign(output, invalid, asc_update_mask_b32(count));
-    count = kNumPhysicalTopk;
+    // kZeroWeightsOnly (Ascend MC2): keep the gate's valid expert ids for dispatch,
+    // only zero the weights so padded rows contribute nothing. The default path
+    // (CUDA/HIP) writes ids=-1 as well, which MC2 dispatch cannot ingest.
+    if constexpr (not kZeroWeightsOnly) {
+        asc_duplicate_scalar(invalid, -1);
+        uint32_t count = 2 * kNumPhysicalTopk;
+        asc_storealign(output, invalid, asc_update_mask_b32(count));
+    }
+    uint32_t count = kNumPhysicalTopk;
     asc_storealign(output + kWeightsOffset, zeros, asc_update_mask_b32(count));
-    if constexpr (kHasUnmappedOutput) {
+    if constexpr (not kZeroWeightsOnly and kHasUnmappedOutput) {
         count = 2 * kNumTopk;
         asc_storealign(output + kLogicalOffset, invalid, asc_update_mask_b32(count));
     }

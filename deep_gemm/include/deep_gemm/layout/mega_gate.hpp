@@ -21,10 +21,12 @@ struct GateArgs {
     __gm__ int64_t* unmapped_topk_idx;
     __gm__ float* topk_weights;
     __gm__ bool* force_random;
+    __gm__ uint32_t* num_token_non_padded;  // Ascend: device scalar ptr (host sets), nullptr disables
     uint64_t unmapped_topk_idx_stride;
     uint32_t num_duplicate_experts;
     uint32_t ep_rank;
     float routed_scaling_factor;
+    uint32_t num_token_non_padded_val;  // Ascend: AIC dereferences the ptr above and stores the value here for AIV
 };
 
 // Shared host/device argument record replicated per slice by launch_replicated().

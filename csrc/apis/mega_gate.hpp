@@ -26,7 +26,8 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     const std::optional<torch::Tensor>& to_physical_map, const std::optional<torch::Tensor>& logical_count,
     const std::optional<torch::Tensor>& unmapped_topk_idx, const std::optional<torch::Tensor>& force_random,
     const std::optional<std::tuple<torch::Tensor, torch::Tensor>>& out,
-    const std::string& ids_dtype, bool round_logits_to_bf16) {
+    const std::string& ids_dtype, bool round_logits_to_bf16,
+    const std::optional<torch::Tensor>& num_token_non_padded) {
     // Config checks
     DJ_HOST_ASSERT(x.dim() == 2 and weight.dim() == 2);
     DJ_HOST_ASSERT(x.device().type() == c10::DeviceType::PrivateUse1 or (runtime->get_dry_run() and x.is_meta()));
@@ -73,6 +74,11 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
         DJ_HOST_ASSERT(unmapped_topk_idx->stride(1) == 1);
         DJ_HOST_ASSERT(m <= 1 or unmapped_topk_idx->stride(0) >= num_topk);
     }
+    if (num_token_non_padded.has_value()) {
+        DJ_HOST_ASSERT(num_token_non_padded->numel() == 1);
+        DJ_HOST_ASSERT(num_token_non_padded->scalar_type() == torch::kInt);
+        DJ_HOST_ASSERT(num_token_non_padded->device() == x.device());
+    }
 
     // Output tensors
     // int32 ids are stored as whole 32-byte rows and skip the 64-bit replica fix-up.
@@ -97,8 +103,9 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
     // Fix the lane width of each token's weight reduction, including partially filled batches.
     const uint32_t num_fixed_rows = runtime->get_deterministic_algorithms()
         ? layout::get_num_packed_rows(8, num_physical_topk, simple_routing) : 0;
-    const auto key = std::format("{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}", m, n, k, num_topk, num_shared_experts,
-                                 runtime->get_num_sms(), simple_routing, num_fixed_rows, int32_ids, round_logits_to_bf16, sigmoid_scoring);
+    const auto key = std::format("{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}/{}", m, n, k, num_topk, num_shared_experts,
+                                 runtime->get_num_sms(), simple_routing, num_fixed_rows, int32_ids, round_logits_to_bf16, sigmoid_scoring,
+                                 num_token_non_padded.has_value());
     const auto cached = configs.get_or_create(key, [&] {
         return std::make_shared<Config>(get_mega_gate_config(m, n, k, num_topk, num_shared_experts, simple_routing, num_fixed_rows));
     });
@@ -119,10 +126,12 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
             .unmapped_topk_idx = unmapped_topk_idx.has_value() ? static_cast<int64_t*>(unmapped_topk_idx->data_ptr()) : nullptr,
             .topk_weights = static_cast<float*>(topk_weights.data_ptr()),
             .force_random = force_random.has_value() ? static_cast<bool*>(force_random->data_ptr()) : nullptr,
+            .num_token_non_padded = num_token_non_padded.has_value() ? static_cast<uint32_t*>(num_token_non_padded->data_ptr()) : nullptr,
             .unmapped_topk_idx_stride = unmapped_topk_idx.has_value() ? static_cast<uint64_t>(unmapped_topk_idx->stride(0)) : num_topk,
             .num_duplicate_experts = to_physical_map.has_value() ? static_cast<uint32_t>(to_physical_map->size(1)) : 0u,
             .ep_rank = static_cast<uint32_t>(ep_rank),
             .routed_scaling_factor = routed_scaling_factor,
+            .num_token_non_padded_val = 0,
         },
         .num_tokens = static_cast<uint32_t>(m),
         .num_experts = static_cast<uint32_t>(n),
@@ -141,6 +150,7 @@ static std::tuple<torch::Tensor, torch::Tensor> bf16_mega_gate(
         .int32_ids = int32_ids,
         .round_logits_to_bf16 = round_logits_to_bf16,
         .sigmoid_scoring = sigmoid_scoring,
+        .has_num_non_padded = num_token_non_padded.has_value(),
     });
     return {topk_idx, topk_weights};
 }
@@ -154,7 +164,8 @@ static void register_apis(py::module_& m) {
           py::arg("fix_routing_mask") = std::nullopt, py::arg("to_physical_map") = std::nullopt,
           py::arg("logical_count") = std::nullopt, py::arg("unmapped_topk_idx") = std::nullopt,
           py::arg("force_random") = std::nullopt, py::arg("out") = std::nullopt,
-          py::arg("ids_dtype") = "int64", py::arg("round_logits_to_bf16") = false);
+          py::arg("ids_dtype") = "int64", py::arg("round_logits_to_bf16") = false,
+          py::arg("num_token_non_padded") = std::nullopt);
 }
 
 } // namespace deep_gemm::mega_gate
