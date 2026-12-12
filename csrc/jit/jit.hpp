@@ -89,6 +89,17 @@ inline void init_jit(const std::string& version, const std::string& library_root
         jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back(
             "--cce-disable-vf-stack-reserved-ubuf");
         jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-std=c++20");
+
+        // Bisheng's CCE frontend does not implement constrained member functions, but it still
+        // advertises concepts support by defining __cpp_concepts. GCC 12+ libstdc++ gates
+        // members on `requires` clauses with __cpp_concepts, so <bits/stl_pair.h> ends up with
+        // both `operator=(const pair&) = delete` and a requires-constrained overload that
+        // bisheng parses as an unconstrained redeclaration. <utility> reaches the CCE include
+        // chain through CANN itself (kernel_operator_data_copy_impl.h), so *any* kernel fails,
+        // not only one that uses std::pair. Telling libstdc++ there are no concepts keeps the
+        // C++17 fallback branches, which bisheng compiles fine.
+        jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-D__cpp_concepts=0");
+
         if (deep_jit::get_env<bool>("DG_JIT_WITH_LINEINFO"))
             jit_runtime->default_compiler_options.debug_info = true;
         return jit_runtime;
