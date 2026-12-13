@@ -80,6 +80,7 @@ struct SymmBuffer {
         DJ_HOST_ASSERT((num_ranks == 8 and rank_hosts.empty()) or rank_hosts.size() == num_ranks,
                        "EP{} Combine URMA requires one host ID per rank", num_ranks);
         const c10::DeviceGuard guard(buffer.device());
+        DJ_HOST_ASSERT(fast_bank_elems != 0, "normal_only buffers cannot prepare URMA");
         allocation->init_urma(kNumAICores, rank_hosts);
         if (!combine_urma_rows.defined()) {
             combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
@@ -87,19 +88,26 @@ struct SymmBuffer {
         return combine_urma_rows;
     }
 
-    layout::Workspace get_workspace(layout::Config config) {
+    layout::Workspace get_workspace(layout::Config config, uint64_t bank = layout::kAutoFastBank) {
         DJ_HOST_ASSERT(num_max_progress_blocks == 0 or pod_union_sync == config.pod_union_sync,
                        "POD Union 4x4 mode must match the registered buffer layout");
-        const layout::Workspace workspace{config, num_max_progress_blocks};
+        const layout::Workspace workspace{config, num_max_progress_blocks,
+                                          num_max_progress_blocks ? fast_bank_elems : bank};
+        DJ_HOST_ASSERT(bank == layout::kAutoFastBank or workspace.fast_bank_elems == bank,
+                       "View and base must use the same fast metadata reservation");
+        DJ_HOST_ASSERT(workspace.normal_only or workspace.fast_bank_elems >= config.required_fast_bank,
+                       "View needs more low-latency metadata than its base reserves");
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= config.get_num_max_progress_blocks(),
                        "The view requires more progress blocks than its base reserves");
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
+        fast_bank_elems = workspace.fast_bank_elems;
         num_max_progress_blocks = workspace.num_max_progress_blocks;
         pod_union_sync = config.pod_union_sync;
         return workspace;
     }
 
 private:
+    uint64_t fast_bank_elems = layout::kAutoFastBank;
     uint32_t num_max_progress_blocks = 0;
     layout::PodUnionSync pod_union_sync = layout::PodUnionSync::kOff;
 };
@@ -114,12 +122,15 @@ static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
 static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
-    const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0) {
+    const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0, bool normal_only = false) {
     DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
-    const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                         hidden, intermediate_hidden, num_shared_experts, pod_union_sync);
-    auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
-        const auto workspace = handle.get_workspace(config);
+    DJ_HOST_ASSERT(!normal_only || pod_union_sync == 0, "POD Union requires low latency");
+    const auto bank = normal_only ? uint64_t{0} : layout::kAutoFastBank;
+    const auto config = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+                                         hidden, intermediate_hidden, num_shared_experts, pod_union_sync).config;
+    const layout::Workspace workspace{config, 0, bank};
+    auto slice_input_buffers = [config, bank](SymmBuffer& handle) {
+        const auto workspace = handle.get_workspace(config, bank);
         const auto& buffer = handle.buffer;
         DJ_HOST_ASSERT(buffer.dim() == 1 and buffer.scalar_type() == torch::kInt8 and buffer.is_contiguous());
         const int64_t num_tokens = config.num_max_tokens_per_rank;
@@ -144,9 +155,9 @@ static auto get_symm_buffer_size_for_mega_moe(
             {num_ring_tokens * (intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16);
         auto expert_recv_count = slice_buffer(buffer, workspace.expert_recv_stats.offset,
             {config.num_ranks, config.num_experts / config.num_ranks}, torch::kInt32);
-        // Initialize both routed combine banks to 0xFF (BF16 0xFFFF sentinel) before peer writes begin
+        // Initialize the allocated routed combine banks to 0xFF (BF16 0xFFFF sentinel) before peer writes begin
         slice_buffer(buffer, workspace.combine_input.offset,
-            {static_cast<int64_t>(2 * workspace.combine_bank_elems * sizeof(uint16_t))},
+            {static_cast<int64_t>(workspace.combine_elems * sizeof(uint16_t))},
             torch::kInt8).fill_(-1);
         return std::make_tuple(x, x_sf, topk_idx, topk_weights,
                                x, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
@@ -304,7 +315,7 @@ static void register_apis(py::module_& m) {
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
-          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0);
+          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0, py::arg("normal_only") = false);
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),

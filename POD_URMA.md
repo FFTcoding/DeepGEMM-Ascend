@@ -78,3 +78,40 @@ for name in combine_qp_layout combine_window_progress pod_union_schedule glm_urm
     "/tmp/${name}_cpu"
 done
 ```
+
+## 紧凑 Workspace
+
+升级时重新构建安装，并重启全部 worker。确保 JIT 引用同一版本的头文件。
+默认 SymmBuffer 仍可运行普通 MTE、低延迟 MTE 和 V0。低延迟路径要求每个 Token
+选出的专家互不重复。每个快速元数据 Bank 分配的记录数为
+`num_experts * align_up(min(num_max_tokens_per_rank, 4096), 16)`。
+复用 base 时，视图沿用根 Buffer 的 Bank 间距和进度区，视图所需的快速元数据记录数
+不能超过根 Buffer 的预留量。POD Union V2–V5 仅允许低延迟执行，因此省去普通分发元数据。
+
+仅在工作区的所有调用都使用普通 MTE 时才传 `normal_only=True`。
+此选项禁用低延迟自动选择，省去第二个 Combine Bank、快速元数据和 Jetty Cache。
+所有 Rank 应使用相同选项。视图自动继承该设置。此模式拒绝 URMA 和显式低延迟调用。
+Prefill 和低延迟 Decode 共用工作区时应保持默认设置。
+
+```python
+buf = deep_gemm.SymmBuffer(group, 576, 1024, 8, 7168, 3072,
+                            num_shared_experts=1, normal_only=True)
+print(buf.num_bytes / 2**20, "MiB")
+```
+
+以下为单个根工作区每 Rank 的申请量（MiB），按 E576、共享专家 1、K8、H7168、I3072
+计算。仅包含对齐后的 SymmBuffer，不含 HCOMM、模型权重和其它分配。
+
+| EP | Capacity | bb2336f | 默认 | 普通 MTE 专用 | V5 |
+|---|---:|---:|---:|---:|---:|
+| 8 | 1024 | 662 | 606 | 486 | 不支持 |
+| 64 | 576 | 536 | 478 | 410 | 458 |
+| 64 | 1024 | 676 | 620 | 500 | 584 |
+
+单机 8 卡可分别验证两条 MTE 路径。每条命令启动独立进程，输出工作区字节数，
+并检查结果形状与有限性。数值精度另用 tests/test_mega_moe.py 验证。
+
+```bash
+WORLD_SIZE=1 RANK=0 python3 tests/smoke_pod_urma.py --backend normal --capacity 1024 --rows 48 96 576 1024 --soft-clamp
+WORLD_SIZE=1 RANK=0 python3 tests/smoke_pod_urma.py --backend mte --capacity 1024 --rows 48 96 576 1024 --soft-clamp
+```

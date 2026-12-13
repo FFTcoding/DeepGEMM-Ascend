@@ -1613,9 +1613,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             uint64_t second_metadata = 0;
             uint32_t src_token_stride = 0;
             if constexpr (kLowLatency) {
-                const uint64_t meta_bank_offset = active_bank * layout::kFastSrcMetadataBankElems;
+                const uint64_t meta_bank_offset = active_bank * kWorkspace.fast_bank_elems;
                 const auto metadata_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
-                    meta_bank_offset + kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx, layout::kNumFastSrcSlotsPerExpert));
+                    meta_bank_offset + kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx, kConfig.fast_slots));
                 const auto trace = timer.begin(AIV_DISPATCH_WAIT);
                 comm::wait_until([&]() __aicore__ {
                     if (((token_metadata = asc_load_dev(metadata_ptr)) & layout::kRecordArrivalBit) != 0)
@@ -1637,7 +1637,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         dispatch_pair_same_peer(pull.src_m_idx, peer_begin, pull.src_m_end[src_rank_idx] - pull.src_prefix)) {
                         const auto second_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
                             meta_bank_offset + kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx,
-                                pull.src_m_idx - peer_begin, layout::kNumFastSrcSlotsPerExpert));
+                                pull.src_m_idx - peer_begin, kConfig.fast_slots));
                         const uint64_t candidate = asc_load_dev(second_ptr);
                         if ((candidate & layout::kRecordArrivalBit) != 0) {
                             second_metadata = candidate & ~uint64_t{layout::kRecordArrivalBit};
@@ -2247,7 +2247,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t,
           bool kRMSNorm = false, bool kTimer = false, uint32_t kPodUnionSync = 0, bool kInterleaveNZ = false,
-          uint32_t kNumCores = kNumAICores>
+          uint32_t kNumCores = kNumAICores, uint64_t kFastBank = layout::kAutoFastBank>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp, bool soft_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -2259,7 +2259,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     static constexpr layout::Workspace kWorkspace{
         {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
          static_cast<layout::PodUnionSync>(kPodUnionSync)},
-        kNumMaxProgressBlocks};
+        kNumMaxProgressBlocks, kFastBank};
+    static_assert(!kLowLatency || kWorkspace.fast_bank_elems >= kWorkspace.config.required_fast_bank);
+    static_assert(kLowLatency || kPodUnionSync == 0);
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
     static_assert(kPodUnionSync == 0 or (kPodUnionSync >= 2 and kPodUnionSync <= 5));

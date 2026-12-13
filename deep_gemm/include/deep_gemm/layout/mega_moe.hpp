@@ -34,7 +34,8 @@ constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 // Fast-metadata slots assume unique experts per token and num_tokens <= kNumFastSrcSlotsPerExpert
 constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
-constexpr uint64_t kFastSrcMetadataBankElems = static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert;
+// Zero selects normal MTE only. A view always inherits its root's bank pitch.
+constexpr uint64_t kAutoFastBank = ~uint64_t{0};
 // Unwritten routed combine slots hold BF16 -NaN (0xFFFF), never produced by valid GEMM outputs
 constexpr uint16_t kCombineSentinelBF16 = 0xffffu;
 constexpr uint32_t kCombineSentinelU32 = 0xffffffffu;
@@ -107,6 +108,11 @@ struct Config {
     // Reserve complete sectors of packed index/weight entries
     const uint32_t num_src_slots_per_expert = aligned(num_max_tokens_per_rank * num_topk, uint32_t{kL2SectorBytes / sizeof(uint64_t)});
     const uint64_t num_src_indices = static_cast<uint64_t>(num_experts) * num_src_slots_per_expert;
+    // Low latency requires distinct top-k experts within each token. Reserve one
+    // record per source token per expert, padded for the interleaved GM index.
+    const uint32_t fast_slots = aligned(num_max_tokens_per_rank < kNumFastSrcSlotsPerExpert ?
+        num_max_tokens_per_rank : kNumFastSrcSlotsPerExpert, uint32_t{kL2SectorBytes / sizeof(uint64_t)});
+    const uint64_t required_fast_bank = static_cast<uint64_t>(num_experts) * fast_slots;
     const uint32_t num_padded_shared_rows = aligned(num_max_tokens_per_rank, BLOCK_M);
 
     const uint32_t num_max_shared_m_blocks = num_shared_experts > 0 ? ceil_div(num_max_tokens_per_rank, BLOCK_M) : 0;
@@ -255,6 +261,11 @@ public:
 
     Config config;
     uint32_t num_max_progress_blocks;
+    uint64_t fast_bank_elems;
+    const bool normal_only = fast_bank_elems == 0;
+    // POD Union always requires low_latency=True. Its regular dispatch metadata is never read.
+    const uint64_t regular_records = config.pod_union_sync == PodUnionSync::kOff ? config.num_src_indices : 0;
+
 
     // Control and count snapshots have fixed positions across payload layouts
     uint64_t next_offset = 0;
@@ -265,9 +276,9 @@ public:
     // Double-buffered by (epoch & 1) in URMA sentinel mode so metadata_reusable=true stays race-free without end alignment.
     Buffer<uint32_t> expert_recv_count{next_offset, 2 * kNumMaxExperts};
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
-    Buffer<uint64_t> fast_src_metadata{next_offset, 2 * kFastSrcMetadataBankElems, kNumBufferAlignmentBytes};
+    Buffer<uint64_t> fast_src_metadata{next_offset, 2 * fast_bank_elems, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
-    Buffer<uint8_t> urma_jetty_cache{next_offset, static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
+    Buffer<uint8_t> urma_jetty_cache{next_offset, normal_only ? 0 : static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
@@ -289,7 +300,7 @@ public:
     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
     Buffer<uint32_t> expert_src_m_stride{next_offset, ((config.pod_union_phases or config.pod_union_fixed_m) ? 2 : 1) * (config.num_experts / config.num_ranks), kL2SectorBytes};
     // Per expert/source/slot: weight bits [63:32], source token-topk index [31:0]
-    Buffer<uint64_t> src_token_metadata{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
+    Buffer<uint64_t> src_token_metadata{next_offset, regular_records, kNumBufferAlignmentBytes};
     Buffer<uint32_t> expert_token_topk_idx{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
 
     struct {
@@ -320,9 +331,10 @@ public:
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // Two alternating BF16 banks per route (epoch & 1 active, inactive bank reset in idle AIV1 polls); shared output stays separate
+    // Low latency uses two alternating BF16 banks per route (epoch & 1 active, inactive bank reset in idle AIV1 polls); shared output stays separate
     const uint64_t combine_bank_elems = static_cast<uint64_t>(config.num_topk) * config.num_max_tokens_per_rank * config.hidden;
-    Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
+    const uint64_t combine_elems = (normal_only ? 1 : 2) * combine_bank_elems;
+    Buffer<bf16_t> combine_input{next_offset, combine_elems, kNumBufferAlignmentBytes};
     Buffer<bf16_t> shared_output{
         next_offset, config.num_shared_experts > 0 ? static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.hidden : 0,
         kNumBufferAlignmentBytes};
@@ -336,8 +348,9 @@ public:
 
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 
-    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0):
-        config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()) {}
+    constexpr __aicore__ Workspace(Config config, uint32_t num_max_progress_blocks = 0, uint64_t bank = kAutoFastBank):
+        config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()),
+        fast_bank_elems(bank == kAutoFastBank ? config.required_fast_bank : bank) {}
 };
 
 } // namespace deep_gemm::mega_moe::layout

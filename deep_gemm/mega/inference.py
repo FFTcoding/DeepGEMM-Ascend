@@ -20,6 +20,8 @@ class SymmBuffer:
     Registered allocations stay in the pool until process exit; destroy() does not free HBM.
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
+    normal_only=True reserves a single Combine bank for ordinary MTE. Views
+    inherit this setting. Low-latency MTE and URMA require the default layout.
     Opt in to POD Union 4x4 with the physical Union port ID of each process-group rank.
     Use union_sync='v2' for an AIV1 drain, 'v3' for a rank-local barrier (default), 'v4' for fixed M-blocks,
     or 'v5' for bounded Combine lag with fixed M-blocks.
@@ -37,7 +39,8 @@ class SymmBuffer:
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
                  *, union_port_ids: Sequence[int] | None = None,
-                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None):
+                 union_sync: Literal['v2', 'v3', 'v4', 'v5'] | None = None,
+                 normal_only: bool | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -71,12 +74,19 @@ class SymmBuffer:
             if (size not in (32, 64) or len(port_ids) != size or len(set(ports)) != size // 8
                     or tuple(port for port in ports for _ in range(8)) != port_ids):
                 raise ValueError('POD Union phases require EP32 or EP64 with distinct consecutive blocks of eight ranks per port')
+        if base is not None:
+            if normal_only is not None and normal_only != base.normal_only:
+                raise ValueError('normal_only must match the base buffer')
+            normal_only = base.normal_only
+        self.normal_only = bool(normal_only)
+        if self.normal_only and sync_mode:
+            raise ValueError('POD Union requires low-latency storage')
         self._union_port_ids = port_ids
         self._union_sync_mode = sync_mode
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode, self.normal_only)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -120,6 +130,8 @@ class SymmBuffer:
         Hosts must have equal rank counts. Local EP8 may omit the list to use the intra-host CTP path.
         """
         assert self.handle is not None
+        if self.normal_only:
+            raise ValueError('normal_only buffers cannot prepare URMA')
         rows = self.handle.prepare_combine_urma([] if rank_hosts is None else rank_hosts)
         dist.barrier(self.group)
         return rows
@@ -246,6 +258,10 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     this mode, which applies route weights in Combine.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    if sym_buffer.normal_only:
+        if low_latency or combine_urma:
+            raise ValueError('normal_only buffers require normal MTE')
+        low_latency = False
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,

@@ -24,11 +24,11 @@ def worker(local_rank, args):
         print('Loaded', dg.__file__, dg._C.__file__, flush=True)
     root = dg.SymmBuffer(group, 576, args.capacity, 8, 7168, 3072, num_shared_experts=1,
                          union_sync='v5' if args.backend == 'v5' else None,
-                         union_port_ids=args.ports)
+                         union_port_ids=args.ports, normal_only=args.backend == 'normal')
     case = None
     try:
         counters = None
-        if args.backend != 'mte':
+        if args.backend in ('v0', 'v5'):
             counters = root.prepare_combine_urma(args.hosts)
         case = MegaMoECase(group, 7168, 3072, 576, 8, args.capacity, 1,
                            with_baseline=False, base=root, soft_clamp=args.soft_clamp)
@@ -37,20 +37,20 @@ def worker(local_rank, args):
             if counters is not None:
                 counters.fill_(-1)
             dist.barrier(group)
-            y = case.run_fused(low_latency=True, combine_urma=counters is not None)
+            y = case.run_fused(low_latency=args.backend != 'normal', combine_urma=counters is not None)
             torch.npu.synchronize()
-            ok = tuple(y.shape) == (rows, 7168)
+            ok = tuple(y.shape) == (rows, 7168) and torch.isfinite(y).all().item()
             total = None
             if counters is not None:
                 counts = counters.cpu().long()
                 total = counts.sum().item()
                 ok = ok and counts.numel() == 32 and counts.min().item() >= 0 and total > 0
             print(f'rank={rank} ep={ep} rows={rows} backend={args.backend} '
-                  f'union={root._union_sync_mode} urma_count={total}', flush=True)
+                  f'workspace_bytes={root.num_bytes} union={root._union_sync_mode} urma_count={total}', flush=True)
             status = torch.tensor([int(ok)], device='npu', dtype=torch.int32)
             dist.all_reduce(status, op=dist.ReduceOp.MIN, group=group)
             if not status.item():
-                raise RuntimeError(f'Invalid output shape or no URMA traffic for rows={rows}')
+                raise RuntimeError(f'Invalid output or no URMA traffic for rows={rows}')
             if rank == 0:
                 print(f'PASS {args.backend} rows={rows}', flush=True)
     finally:
@@ -62,7 +62,7 @@ def worker(local_rank, args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--backend', choices=['mte', 'v0', 'v5'], required=True)
+    parser.add_argument('--backend', choices=['normal', 'mte', 'v0', 'v5'], required=True)
     parser.add_argument('--rows', type=int, nargs='+', default=[96, 384])
     parser.add_argument('--capacity', type=int, default=384)
     parser.add_argument('--soft-clamp', action='store_true')
@@ -77,7 +77,7 @@ if __name__ == '__main__':
         parser.error('rows must be positive and fit capacity <= 4096')
     if ep == 8 and args.backend == 'v5':
         parser.error('Union V5 requires EP32 or EP64')
-    if nodes > 1 and args.backend != 'mte':
+    if nodes > 1 and args.backend in ('v0', 'v5'):
         if not args.topology:
             parser.error('Multi-host URMA needs --topology')
         config = json.loads(args.topology.read_text())

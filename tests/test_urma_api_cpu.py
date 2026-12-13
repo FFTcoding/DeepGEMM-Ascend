@@ -49,6 +49,23 @@ class UrmaApiTest(unittest.TestCase):
         self.assertEqual(params['pod_union_sync'], 0)
         self.native.SymmBuffer.return_value.prepare_combine_urma.assert_not_called()
 
+    def test_normal_only(self):
+        root = self.buffer(normal_only=True)
+        self.assertIs(self.native.get_symm_buffer_size_for_mega_moe.call_args.args[-1], True)
+        view = self.buffer(base=root)
+        self.assertIs(self.launch(view)['low_latency'], False)
+        with self.assertRaises(ValueError):
+            self.buffer(base=root, normal_only=False)
+        with self.assertRaises(ValueError):
+            view.prepare_combine_urma()
+        with self.assertRaises(ValueError):
+            self.launch(view, low_latency=True)
+        with self.assertRaises(ValueError):
+            self.launch(root, combine_urma=True)
+        with self.assertRaises(ValueError):
+            self.buffer(normal_only=True, union_port_ids=[i // 8 for i in range(32)], union_sync='v5')
+        self.native.SymmBuffer.return_value.prepare_combine_urma.assert_not_called()
+
     def test_ep8_ctp(self):
         buf = self.buffer()
         buf.prepare_combine_urma()

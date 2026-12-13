@@ -182,6 +182,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         // Overlap peer retirement checks with local route staging.
         if (thread_idx < kNumThreadsPerWarp) {
             // Previous peer completion retires metadata reads; growth still needs full retirement.
+            // Keep the logical extent for the growth check even when POD omits regular records.
             const auto previous = __builtin_bit_cast(layout::RetiredState,
                                                      asc_ldcg(reinterpret_cast<__gm__ ulong4*>(kWorkspace.retired.get_ptr(buffer))));
             next_epoch = previous.epoch + 1;
@@ -237,7 +238,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
              expert_idx < expert_end; expert_idx += kNumWarps) {
             const uint32_t num_send_tokens = ub_expert_send_count[expert_idx];
             if constexpr (kLowLatency)
-                assert(num_send_tokens <= layout::kNumFastSrcSlotsPerExpert);
+                assert(num_send_tokens <= kConfig.fast_slots);
             const uint32_t dst_rank_idx = expert_idx / kNumExpertsPerRank;
             const uint32_t local_expert_idx = expert_idx % kNumExpertsPerRank;
             const auto remote_base = layout::SymBuffer::map(buffer, dst_rank_idx, ub_offsets);
@@ -249,8 +250,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
                 const auto dst_meta_ptr = kLowLatency
                     ? kWorkspace.fast_src_metadata.get_ptr(remote_base,
-                        meta_bank * layout::kFastSrcMetadataBankElems +
-                        kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, layout::kNumFastSrcSlotsPerExpert))
+                        meta_bank * kWorkspace.fast_bank_elems +
+                        kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, kConfig.fast_slots))
                     : kWorkspace.src_token_metadata.get_ptr(remote_base,
                         kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, 0));
                 asc_stcg(dst_meta_ptr,

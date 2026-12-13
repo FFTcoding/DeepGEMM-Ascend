@@ -51,7 +51,10 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const auto& config = workspace.config;
     const auto num_local_experts = config.num_experts / config.num_ranks;
     bool is_low_latency = false;
-    if (args.low_latency.has_value()) {
+    if (workspace.normal_only) {
+        DJ_HOST_ASSERT(!args.low_latency.value_or(false) && !args.urma_channels,
+                       "normal_only buffers require normal MTE");
+    } else if (args.low_latency.has_value()) {
         is_low_latency = args.low_latency.value();
         if (is_low_latency)
             DJ_HOST_ASSERT(args.num_tokens <= mega_moe::layout::kNumFastSrcSlotsPerExpert);
@@ -67,7 +70,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool pod_or_urma = config.pod_union_sync != mega_moe::layout::PodUnionSync::kOff or args.urma_channels != nullptr;
     const auto num_ai_cores = resolve_mega_moe_num_ai_cores(runtime->get_num_sms(), is_low_latency, pod_or_urma, args.num_ai_cores);
     // Each launch geometry participates in the JIT specialization.
-    const auto core_template_arg = num_ai_cores == kNumAICores ? std::string{} : std::format(", {}", num_ai_cores);
+    const auto core_template_arg = std::format(", {}, {}ull", num_ai_cores, workspace.fast_bank_elems);
     const auto policy = args.shared_routed_post_scale
         ? std::format("#define DG_SHARED_POST_SCALE_BITS {}u\n",
                       __builtin_bit_cast(uint32_t, *args.shared_routed_post_scale))
