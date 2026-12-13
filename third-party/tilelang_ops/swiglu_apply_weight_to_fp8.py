@@ -42,12 +42,14 @@ def get_swiglu_forward_kernel_asc(
     with_weight: bool,
     with_routed_scaling: bool,
     clamp_value,
+    soft_clamp: bool,
     count_clamp: bool,
     in_dtype: T.dtype,
     out_config: CastOutputConfig,
     num_vec_cores: int,
 ):
     has_clamp = clamp_value is not None
+    has_soft_clamp = soft_clamp and clamp_value is not None
     has_psum = num_experts > 0
 
     assert not count_clamp or has_clamp
@@ -158,7 +160,15 @@ def get_swiglu_forward_kernel_asc(
                     else:
                         val_l = S.vld(xl_ub[col])
                         val_r = S.vld(xr_ub[col])
-                    if has_clamp:
+                    if has_soft_clamp:
+                        # GLM-CSA soft clamp: L * tanh(x/L) = L * (exp(2x/L)-1)/(exp(2x/L)+1)
+                        ones = S.vdup(1.0, T.float32)
+                        neg_two_over_L = -2.0 / clamp_value
+                        exp_l = S.vexpdif(zeros, S.vmuls(val_l, neg_two_over_L))
+                        silu_l = S.vmuls(S.vdiv(S.vsub(exp_l, ones), S.vadd(exp_l, ones), precision=precision), clamp_value)
+                        exp_r = S.vexpdif(zeros, S.vmuls(val_r, neg_two_over_L))
+                        mul_r = S.vmuls(S.vdiv(S.vsub(exp_r, ones), S.vadd(exp_r, ones), precision=precision), clamp_value)
+                    elif has_clamp:
                         silu_l = S.vmins(val_l, clamp_value)
                         mul_r = S.vmaxs(S.vmins(val_r, clamp_value), -clamp_value)
                     else:
@@ -429,6 +439,7 @@ def swiglu_apply_weight_to_fp8(
     psum_num_tokens_per_expert: torch.Tensor | None = None,
     clamp_value: float | None = None,
     expert_alignment: int = 128,
+    soft_clamp: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert x.ndim == 2 and x.is_contiguous() and x.dtype == torch.bfloat16
     num_tokens, hidden = x.shape
@@ -441,7 +452,7 @@ def swiglu_apply_weight_to_fp8(
     if num_tokens:
         kernel = get_swiglu_forward_kernel_asc(
             hidden, num_experts, expert_alignment, topk_weights is not None, False,
-            clamp_value, False, T.bfloat16, config,
+            clamp_value, soft_clamp, False, T.bfloat16, config,
             2 * torch.npu.get_device_properties(x.device).cube_core_num)
         kernel(x, out, out_sf, psum_num_tokens_per_expert, topk_weights, 1.0, None)
     else:

@@ -155,6 +155,7 @@ static void fp8_fp4_mega_moe(
     const std::tuple<int, int, int>& recipe,
     const std::string& activation,
     const std::optional<float>& activation_clamp_opt,
+    const bool& soft_clamp,
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
@@ -225,6 +226,7 @@ static void fp8_fp4_mega_moe(
         .weights = {l1, l2, shared_l1, shared_l2},
         .num_tokens = num_tokens,
         .activation_clamp = static_cast<float>(c10::BFloat16(activation_clamp)),
+        .soft_clamp = soft_clamp,
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
@@ -249,7 +251,7 @@ static void register_apis(py::module_& m) {
           py::arg("sym_buffer_ptrs"), py::arg("rank_idx"), py::arg("num_max_tokens_per_rank"),
           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
-          py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
+          py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("soft_clamp"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
 }
 

@@ -39,7 +39,7 @@ __simd_vf__ inline void vf_cast_fp4_to_fp8_scaled(__ubuf__ uint8_t* src, __ubuf_
 template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
-                                        uint32_t valid_m, float activation_clamp) {
+                                        uint32_t valid_m, float activation_clamp, bool soft_clamp) {
     constexpr uint32_t kNumRowsPerIteration = 2;
     constexpr uint32_t kNumPairsPerRow = (layout::BLOCK_N / 2) / MX_SF_DIVISOR;
     constexpr uint32_t kNumPairs = kNumRowsPerIteration * kNumPairsPerRow;
@@ -57,6 +57,12 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
     vector_uint32_t exponent_mask, inv_scale_bias;
     asc_duplicate_scalar(exponent_mask, 0x7f800000u);
     asc_duplicate_scalar(inv_scale_bias, 0x7f000000u);  // (2 * 127) << 23
+    // Soft-clamp (GLM-CSA) constants: tanh(x/L)=1-2/(exp(2x/L)+1)
+    vector_float sf_ones, sf_two_over_L, sf_neg_two, sf_L;
+    asc_duplicate_scalar(sf_ones, 1.0f);
+    asc_duplicate_scalar(sf_two_over_L, 2.0f / activation_clamp);
+    asc_duplicate_scalar(sf_neg_two, -2.0f);
+    asc_duplicate_scalar(sf_L, activation_clamp);
 
     auto gate_ptr = input;
     auto up_ptr = input + layout::BLOCK_N / 2;
@@ -84,12 +90,34 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_loadalign_brc_postupdate(route_weight[1], route_weights, 1);
         }
 
-        // Clamp gate above and up on both sides
+        // Bound gate/up. Hard clamp: min(gate, L), clamp(up, ±L). Soft clamp
+        // (GLM-CSA): L * tanh(x / L) on both halves, with tanh(z)=1-2/(exp(2z)+1)
+        // so it reuses the SIMD exp/div primitives.
         #pragma unroll
         for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
-            asc_min_scalar(gate[pair_idx], gate[pair_idx], activation_clamp, pair_mask_b32);
-            asc_min_scalar(up[pair_idx], up[pair_idx], activation_clamp, pair_mask_b32);
-            asc_max_scalar(up[pair_idx], up[pair_idx], -activation_clamp, pair_mask_b32);
+            if (soft_clamp) {
+                vector_float two_z, denom;
+                // gate: L * tanh(gate/L)
+                asc_mul(two_z, gate[pair_idx], sf_two_over_L, pair_mask_b32);
+                asc_exp(two_z, two_z, pair_mask_b32);
+                asc_add_scalar(two_z, two_z, 1.0f, pair_mask_b32);
+                asc_div(denom, sf_ones, two_z, pair_mask_b32);
+                asc_mul(denom, denom, sf_neg_two, pair_mask_b32);
+                asc_add_scalar(denom, denom, 1.0f, pair_mask_b32);           // tanh(gate/L)
+                asc_mul(gate[pair_idx], denom, sf_L, pair_mask_b32);
+                // up: L * tanh(up/L)
+                asc_mul(two_z, up[pair_idx], sf_two_over_L, pair_mask_b32);
+                asc_exp(two_z, two_z, pair_mask_b32);
+                asc_add_scalar(two_z, two_z, 1.0f, pair_mask_b32);
+                asc_div(denom, sf_ones, two_z, pair_mask_b32);
+                asc_mul(denom, denom, sf_neg_two, pair_mask_b32);
+                asc_add_scalar(denom, denom, 1.0f, pair_mask_b32);           // tanh(up/L)
+                asc_mul(up[pair_idx], denom, sf_L, pair_mask_b32);
+            } else {
+                asc_min_scalar(gate[pair_idx], gate[pair_idx], activation_clamp, pair_mask_b32);
+                asc_min_scalar(up[pair_idx], up[pair_idx], activation_clamp, pair_mask_b32);
+                asc_max_scalar(up[pair_idx], up[pair_idx], -activation_clamp, pair_mask_b32);
+            }
             asc_exp_sub(value[pair_idx], reinterpret_cast<vector_float&>(zero_bf16), gate[pair_idx], pair_mask_b32);
         }
 

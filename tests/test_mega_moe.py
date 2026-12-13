@@ -91,9 +91,11 @@ class MegaMoECase:
     def __init__(self, group, hidden, intermediate_hidden, num_experts, num_topk,
                  num_max_tokens_per_rank, num_shared_experts=0, activation_clamp=7.0,
                  with_baseline=True, base=None, rms_norm=False,
-                 out_dtype=torch.bfloat16, rms_eps=None, routing='uniform'):
+                 out_dtype=torch.bfloat16, rms_eps=None, routing='uniform', soft_clamp=False):
         assert not rms_norm or rms_eps is not None, 'rms_eps is required when rms_norm is enabled'
+        assert not soft_clamp or activation_clamp is not None, 'soft_clamp requires activation_clamp'
         self.routing = routing
+        self.soft_clamp = soft_clamp
         rank_idx, num_ranks = group.rank(), group.size()
         num_experts_per_rank = num_experts // num_ranks
         self.buffer = deep_gemm.SymmBuffer(
@@ -135,7 +137,8 @@ class MegaMoECase:
             # Dispatch, grouped GEMMs and SwiGLU must agree on expert padding
             self.alignment = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout()
             self.swiglu = partial(tilelang_ops.swiglu_apply_weight_to_fp8,
-                                   expert_alignment=self.alignment, clamp_value=self.activation_clamp)
+                                   expert_alignment=self.alignment, clamp_value=self.activation_clamp,
+                                   soft_clamp=self.soft_clamp)
             # Give the DeepEP buffer its own communicator
             self.reference_group = dist.new_group(backend='hccl')
             self.ep_buffer = deep_ep.EPBuffer(
@@ -168,6 +171,7 @@ class MegaMoECase:
             shared_l1_weights=self.transformed_shared_l1_weights,
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
+            soft_clamp=self.soft_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
             low_latency=low_latency)
         return out
@@ -350,7 +354,7 @@ def test(local_rank, args):
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
                            activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1,
                            base=base, routing=args.routing, rms_norm=args.rms_norm, rms_eps=args.rms_eps,
-                           out_dtype=getattr(torch, args.out_dtype))
+                           out_dtype=getattr(torch, args.out_dtype), soft_clamp=args.soft_clamp)
         def prepare(num_tokens):
             case.buffer.destroy()
             case.buffer = deep_gemm.SymmBuffer(
@@ -414,6 +418,8 @@ if __name__ == '__main__':
     parser.add_argument('--num-max-tokens-per-rank', type=int, nargs='+', default=[None],
                         help='default: actual token count, at least 1')
     parser.add_argument('--activation-clamp', type=float, nargs='+', default=[7.0])
+    parser.add_argument('--soft-clamp', action='store_true',
+                        help='use GLM-CSA soft clamp limit*tanh(x/limit) in both fused kernel and reference')
     parser.add_argument('--rms-norm', type=int, choices=(0, 1), default=0)
     parser.add_argument('--rms-eps', type=float, default=None)
     parser.add_argument('--out-dtype', choices=('bfloat16', 'float32'), default='bfloat16')
