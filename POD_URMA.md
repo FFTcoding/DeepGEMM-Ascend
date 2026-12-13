@@ -1,0 +1,80 @@
+# GLM MegaMoE POD/URMA 接入
+
+目标为 chenxu214/DeepGEMM-Ascend 的 ef6ea0833945056dd6fec1ef611f4f9ee44fa8a1。
+移植自 AkiYangDev/DeepGEMM-Ascend 的 348c8efcb5e843417f2fea99357705c7e3e576cd。
+保留原 deep_gemm 包名、MegaGate 的 num_token_non_padded、MegaMoE 的 soft_clamp 及其原有调用顺序。
+没有引入来源分支的 MegaGate round-robin、MHC Gate 或精简 wheel。
+
+## 编译与检查
+
+在目标仓库根目录，使用已加载 CANN 环境且安装了匹配 torch、torch_npu 的 Python。
+建议使用干净的工作树，避免残留旧版原生扩展或 JIT 缓存。推荐和上游一样先用 CANN 9.3。
+
+```bash
+git submodule update --init --recursive
+python3 -m pip install --no-build-isolation --no-deps --no-cache-dir --force-reinstall .
+(cd /tmp && python3 - <<'PY'
+import deep_gemm as dg, inspect
+print(dg.__file__, dg._C.__file__)
+assert hasattr(dg.SymmBuffer, 'prepare_combine_urma')
+assert hasattr(dg._C.SymmBuffer, 'prepare_combine_urma')
+sig = inspect.signature(dg.fp8_fp4_mega_moe)
+print(sig)
+assert {'soft_clamp', 'combine_urma'} <= set(sig.parameters)
+PY
+)
+```
+
+升级时一起部署 Python、原生扩展和设备头文件，在所有节点重启进程并重新捕图。
+原有调用默认使用 MTE。工作区布局、同步和调度已更新，请重新测量占用和时延。
+外部代码不要复用旧版的指针、固化偏移或按旧公式计算的工作区大小。
+
+## 接口
+
+1. 普通 MTE、V0 使用普通 SymmBuffer。V5 另建根 buffer，并传 union_sync='v5' 和 union_port_ids。
+   每个 Union 口对应连续八个 EP rank，不同组使用不同的端口 ID。
+2. 目标为 32 个可用 AIC。各 rank 在捕图前按同一顺序调用根 buffer 的
+   prepare_combine_urma(rank_hosts)，保存返回的设备计数 Tensor。
+   EP8 单机使用无参数调用，要求有机内 UBC_CTP 链路。跨机使用真实主机映射。
+   所有 view 通过 base 继承通道和同步模式。V5 和普通布局不能共用同一根 buffer。
+3. 在写入 MXFP8 数据和 Gate 结果前选择好 buffer。原 fp8_fp4_mega_moe 调用增加
+   low_latency=True, combine_urma=True。每个 token 的专家 ID 要唯一，行数不能超过 4096 或工作区容量。
+   soft_clamp=True 时用正的有限 activation_clamp。shared_routed_post_scale 会改变数值路径，
+   只在调用方明确需要时设置。timer、before_launch、num_ai_cores 为可选关键字。
+4. 默认 Flash 策略仅覆盖来源分支已配置的 384 专家模型。576 专家请显式选路。
+   若使用 SGLang PR 14，仍需在 SGLang 放行 (576, 8, 7168, 3072)，在真实拓扑 JSON 中加
+   "ep64_routes": {"96": "v0", "384": "v5"} 或相应 ep32_routes。该配置用于试验。
+   行数按 padding 后实际输入计算。单机 EP8 使用下面的独立脚本。
+
+## NPU 功能测试
+
+每个节点执行一次，内部会拉起 8 个进程。以随机权重执行 576 个路由专家、1 个共享专家、
+TopK8、H7168、I3072。省略 --soft-clamp 可测试普通裁剪。各组使用相同参数。
+脚本会直接指定后端，跳过 Flash 策略。多机只读取拓扑 JSON 的 rank_hosts 和 V5 所需的 union_port_ids。
+
+```bash
+# 单机
+WORLD_SIZE=1 RANK=0 python3 tests/smoke_pod_urma.py --backend mte --soft-clamp
+WORLD_SIZE=1 RANK=0 python3 tests/smoke_pod_urma.py --backend v0 --soft-clamp
+
+# 多机。WORLD_SIZE 是节点数，EP32 用 4，EP64 用 8。NODE_RANK 从 0 开始。
+export MASTER_ADDR="${MASTER_ADDR:?set master IP}" MASTER_PORT=29501
+export WORLD_SIZE=8 RANK="${NODE_RANK:?set node index}"
+python3 tests/smoke_pod_urma.py --backend v5 --topology /path/to/pod-topology.json --rows 96 384 --soft-clamp
+```
+
+URMA 测试在发射前将计数填为 -1，发射后检查每个 rank 的计数已写回且总和为正。
+通过表示功能测试中产生了 URMA 流量。精度、吞吐、整模图回放和真实路由还需单独验证。
+多机同主机的 peer 仍可走 MTE。V5 仅支持 EP32/64。EP8 每卡 72 个专家，需预留权重转换峰值。
+
+## 无 NPU 的回归检查
+
+```bash
+set -e
+python3 tests/test_urma_api_cpu.py
+python3 tests/test_pod_union_flash_policy_cpu.py
+for name in combine_qp_layout combine_window_progress pod_union_schedule glm_urma_layout; do
+    g++ -std=c++20 -Itests/timer_cpu_stubs -Ideep_gemm/include "tests/${name}_cpu.cpp" -o "/tmp/${name}_cpu"
+    "/tmp/${name}_cpu"
+done
+```

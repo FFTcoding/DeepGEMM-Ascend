@@ -163,7 +163,7 @@ class MegaMoECase:
         buffer.topk_weights[:num_tokens].copy_(self.topk_weights)
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
-    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None):
+    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, *, combine_urma=False):
         out = self.y if out is None else out
         rms_weight = self.rms_weight if use_rms_norm else None
         deep_gemm.fp8_fp4_mega_moe(
@@ -173,7 +173,7 @@ class MegaMoECase:
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             soft_clamp=self.soft_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency)
+            low_latency=low_latency, combine_urma=combine_urma)
         return out
 
     def run_baseline(self, synchronize_compile=False):
