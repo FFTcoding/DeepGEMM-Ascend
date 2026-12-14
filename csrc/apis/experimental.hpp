@@ -15,6 +15,10 @@ static void register_apis(pybind11::module_& m) {
                   pybind11::arg("slots"), pybind11::arg("q"), pybind11::arg("cache"), pybind11::arg("eps"));
     submodule.def("v41f_wv_o_proj", &v41f_wv_o_proj, pybind11::arg("x"), pybind11::arg("wv_weight"),
                   pybind11::arg("o_weight"), pybind11::arg("y"));
+    // bf16 plain-tensor overload: x / wv_weight are bf16; only the O-proj
+    // weight and the MXFP8 activation quantization stay fp8.
+    submodule.def("v41f_wv_o_proj", &v41f_wv_o_proj_bf16, pybind11::arg("x"), pybind11::arg("wv_weight"),
+                  pybind11::arg("o_weight"), pybind11::arg("y"));
 }
 
 } // namespace deep_gemm::experimental
