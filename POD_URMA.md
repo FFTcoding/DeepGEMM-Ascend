@@ -67,13 +67,26 @@ URMA 测试在发射前将计数填为 -1，发射后检查每个 rank 的计数
 通过表示功能测试中产生了 URMA 流量。精度、吞吐、整模图回放和真实路由还需单独验证。
 多机同主机的 peer 仍可走 MTE。V5 仅支持 EP32/64。EP8 每卡 72 个专家，需预留权重转换峰值。
 
+## 低延迟 Dispatch 和 Combine
+
+启用 `combine_urma=True` 后，非 POD 的 EP64 视图在容量不超过 1024、每卡至多 16 个路由专家且 UB 空间足够时，
+首个本地专家的 Count 携带路由索引。接收端用全局 slot 表定位源卡和行，先发布 Dispatch 进度，
+再独立推进该专家的权重读取。SwiGLU 在权重就绪后消费数据。容量不超过 128 时使用单分片进度计数。
+
+URMA Combine 按本次调用的实际行数选择回传方式。128 至 512 行时把同一源卡上连续的回传行合成至多
+4 行的 WRITE，其他行数保持逐行发送。POD 路径保留分组边界。打点中的 Combine 行数按实际提交的行数统计。
+多个视图共享根工作区的 Combine Bank 起始位置和间距，视图所需的回传空间不能超过根工作区预留量。
+
+单机 EP8 可用 `python3 tests/test_combine_return_ep8.py` 对照普通 MTE 与低延迟 URMA，
+覆盖合包边界、无效路由、不同 Rank 的行数差异及交替复用两个 Bank。
+
 ## 无 NPU 的回归检查
 
 ```bash
 set -e
 python3 tests/test_urma_api_cpu.py
 python3 tests/test_pod_union_flash_policy_cpu.py
-for name in combine_qp_layout combine_window_progress pod_union_schedule glm_urma_layout; do
+for name in combine_qp_layout combine_window_progress pod_union_schedule glm_urma_layout ep64_count_packet; do
     g++ -std=c++20 -Itests/timer_cpu_stubs -Ideep_gemm/include "tests/${name}_cpu.cpp" -o "/tmp/${name}_cpu"
     "/tmp/${name}_cpu"
 done
@@ -105,8 +118,8 @@ print(buf.num_bytes / 2**20, "MiB")
 | EP | Capacity | bb2336f | 默认 | 普通 MTE 专用 | V5 |
 |---|---:|---:|---:|---:|---:|
 | 8 | 1024 | 662 | 606 | 486 | 不支持 |
-| 64 | 576 | 536 | 478 | 410 | 458 |
-| 64 | 1024 | 676 | 620 | 500 | 584 |
+| 64 | 576 | 536 | 480 | 410 | 458 |
+| 64 | 1024 | 676 | 622 | 500 | 584 |
 
 单机 8 卡可分别验证两条 MTE 路径。每条命令启动独立进程，输出工作区字节数，
 并检查结果形状与有限性。数值精度另用 tests/test_mega_moe.py 验证。

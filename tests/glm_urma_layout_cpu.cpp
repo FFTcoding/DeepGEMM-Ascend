@@ -30,7 +30,9 @@ static void check(const WS& ws) {
 
 int main() {
     constexpr WS base{{64, 576, 1, 1024, 8, 7168, 3072}};
-    constexpr WS view{{64, 576, 1, 96, 8, 7168, 3072}, base.num_max_progress_blocks, base.fast_bank_elems};
+    constexpr WS view{{64, 576, 1, 96, 8, 7168, 3072}, base.num_max_progress_blocks, base.fast_bank_elems, base.combine_geometry};
+    static_assert(view.combine_input.offset == base.combine_input.offset);
+    static_assert(view.combine_bank_elems == base.combine_bank_elems);
     static_assert(view.progress.blocks.offset == base.progress.blocks.offset);
     static_assert(view.fast_bank_elems == base.fast_bank_elems);
     static_assert(view.num_aligned_bytes <= base.num_aligned_bytes);

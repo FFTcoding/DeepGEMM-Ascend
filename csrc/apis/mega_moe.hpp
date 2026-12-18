@@ -92,7 +92,7 @@ struct SymmBuffer {
         DJ_HOST_ASSERT(num_max_progress_blocks == 0 or pod_union_sync == config.pod_union_sync,
                        "POD Union 4x4 mode must match the registered buffer layout");
         const layout::Workspace workspace{config, num_max_progress_blocks,
-                                          num_max_progress_blocks ? fast_bank_elems : bank};
+                                          num_max_progress_blocks ? fast_bank_elems : bank, combine_geometry};
         DJ_HOST_ASSERT(bank == layout::kAutoFastBank or workspace.fast_bank_elems == bank,
                        "View and base must use the same fast metadata reservation");
         DJ_HOST_ASSERT(workspace.normal_only or workspace.fast_bank_elems >= config.required_fast_bank,
@@ -100,13 +100,19 @@ struct SymmBuffer {
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= config.get_num_max_progress_blocks(),
                        "The view requires more progress blocks than its base reserves");
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
+        DJ_HOST_ASSERT(uint64_t{config.num_topk} * config.num_max_tokens_per_rank * config.hidden <= workspace.combine_bank_elems,
+                       "View needs more combine storage than its base reserves");
+        combine_geometry = workspace.combine_geometry;
         fast_bank_elems = workspace.fast_bank_elems;
         num_max_progress_blocks = workspace.num_max_progress_blocks;
         pod_union_sync = config.pod_union_sync;
         return workspace;
     }
 
+    bool has_layout() const { return num_max_progress_blocks != 0; }
+
 private:
+    layout::CombineGeometry combine_geometry{};
     uint64_t fast_bank_elems = layout::kAutoFastBank;
     uint32_t num_max_progress_blocks = 0;
     layout::PodUnionSync pod_union_sync = layout::PodUnionSync::kOff;
@@ -130,6 +136,7 @@ static auto get_symm_buffer_size_for_mega_moe(
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync).config;
     const layout::Workspace workspace{config, 0, bank};
     auto slice_input_buffers = [config, bank](SymmBuffer& handle) {
+        const bool initialize_banks = !handle.has_layout();
         const auto workspace = handle.get_workspace(config, bank);
         const auto& buffer = handle.buffer;
         DJ_HOST_ASSERT(buffer.dim() == 1 and buffer.scalar_type() == torch::kInt8 and buffer.is_contiguous());
@@ -155,10 +162,12 @@ static auto get_symm_buffer_size_for_mega_moe(
             {num_ring_tokens * (intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16);
         auto expert_recv_count = slice_buffer(buffer, workspace.expert_recv_stats.offset,
             {config.num_ranks, config.num_experts / config.num_ranks}, torch::kInt32);
-        // Initialize the allocated routed combine banks to 0xFF (BF16 0xFFFF sentinel) before peer writes begin
-        slice_buffer(buffer, workspace.combine_input.offset,
-            {static_cast<int64_t>(workspace.combine_elems * sizeof(uint16_t))},
-            torch::kInt8).fill_(-1);
+        // Views inherit the root banks and must not reinitialize live sentinel data.
+        if (initialize_banks) {
+            slice_buffer(buffer, workspace.combine_input.offset,
+                {static_cast<int64_t>(workspace.combine_elems * sizeof(uint16_t))},
+                torch::kInt8).fill_(-1);
+        }
         return std::make_tuple(x, x_sf, topk_idx, topk_weights,
                                x, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
                                l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, expert_recv_count);

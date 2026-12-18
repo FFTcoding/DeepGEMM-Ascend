@@ -70,13 +70,16 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     const bool pod_or_urma = config.pod_union_sync != mega_moe::layout::PodUnionSync::kOff or args.urma_channels != nullptr;
     const auto num_ai_cores = resolve_mega_moe_num_ai_cores(runtime->get_num_sms(), is_low_latency, pod_or_urma, args.num_ai_cores);
     // Each launch geometry participates in the JIT specialization.
-    const auto core_template_arg = std::format(", {}, {}ull", num_ai_cores, workspace.fast_bank_elems);
+    const auto& root = workspace.combine_geometry;
+    const auto core_template_arg = std::format(", {}, {}ull, {}, {}, {}", num_ai_cores, workspace.fast_bank_elems,
+                                               root.topk, root.tokens, root.hidden);
     const auto policy = args.shared_routed_post_scale
         ? std::format("#define DG_SHARED_POST_SCALE_BITS {}u\n",
                       __builtin_bit_cast(uint32_t, *args.shared_routed_post_scale))
         : std::string{};
     const auto code = policy + std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DEEP_GEMM_PACKED_COMBINE {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -85,6 +88,7 @@ static void __instantiate() {{
 
 )",
         args.urma_channels != nullptr ? 1 : 0,
+        args.urma_channels != nullptr and is_low_latency and mega_moe::layout::return_batch_width(args.num_tokens) > 1 ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
